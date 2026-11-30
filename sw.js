@@ -1,4 +1,4 @@
-const CACHE_NAME = "muse-planner-shell-v4";
+const CACHE_NAME = "muse-planner-shell-v5";
 
 self.addEventListener("install", () => {
   self.skipWaiting();

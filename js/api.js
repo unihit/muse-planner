@@ -1131,7 +1131,153 @@
   /* -------------------- 반복 루틴 템플릿 CRUD & 날짜별 적용 -------------------- */
 
   const ROUTINE_COLUMNS =
-    "id, title, type, start_time, duration_min, weekdays, memo, enabled, created_at, updated_at";
+    "id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, created_at, updated_at";
+
+  const holidayYearCache = new Map();
+  let lunarFormatter = null;
+  try {
+    lunarFormatter = new Intl.DateTimeFormat("en-u-ca-chinese", {
+      timeZone: "UTC",
+      month: "numeric",
+      day: "numeric"
+    });
+  } catch {
+    lunarFormatter = null;
+  }
+
+  function parseHolidayDateParts(dateStr) {
+    const [y, m, d] = String(dateStr || todayKst())
+      .split("-")
+      .map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return {
+      year: dt.getUTCFullYear(),
+      month: dt.getUTCMonth() + 1,
+      monthIdx: dt.getUTCMonth(),
+      day: dt.getUTCDate(),
+      dow: dt.getUTCDay()
+    };
+  }
+
+  function formatHolidayYmd(year, monthIdx, day) {
+    const dt = new Date(Date.UTC(year, monthIdx, day));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function getLunarMonthDay(utcDate) {
+    if (!lunarFormatter) return null;
+    try {
+      const parts = lunarFormatter.formatToParts(utcDate);
+      const m = parts.find((p) => p.type === "month")?.value;
+      const d = parts.find((p) => p.type === "day")?.value;
+      if (!m || !d || /bis/i.test(m)) return null;
+      return `${Number(m)}-${Number(d)}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function getKoreanHolidaysForYear(year) {
+    if (holidayYearCache.has(year)) return holidayYearCache.get(year);
+
+    const holidays = new Map();
+    const solarFixed = [
+      ["01-01", "신정", false],
+      ["03-01", "삼일절", true],
+      ["05-05", "어린이날", true],
+      ["06-06", "현충일", false],
+      ["08-15", "광복절", true],
+      ["10-03", "개천절", true],
+      ["10-09", "한글날", true],
+      ["12-25", "성탄절", true]
+    ];
+
+    const subCandidates = [];
+    for (const [md, name, hasSub] of solarFixed) {
+      const ymd = `${year}-${md}`;
+      holidays.set(ymd, name);
+      if (hasSub) {
+        const dow = parseHolidayDateParts(ymd).dow;
+        if (dow === 0 || dow === 6) subCandidates.push(ymd);
+      }
+    }
+
+    // 음력 공휴일(설날·부처님오신날·추석)은 연초/연말 전후 포함 스캔
+    const scanStart = Date.UTC(year - 1, 11, 20);
+    const scanEnd = Date.UTC(year + 1, 0, 10);
+    const addLunarHoliday = (ymd, name) => {
+      if (!ymd.startsWith(`${year}-`)) return;
+      const prev = holidays.get(ymd);
+      holidays.set(ymd, prev ? `${prev} · ${name}` : name);
+    };
+
+    const seollalDays = [];
+    const chuseokDays = [];
+    for (let ts = scanStart; ts <= scanEnd; ts += 86400000) {
+      const dt = new Date(ts);
+      const md = getLunarMonthDay(dt);
+      if (md === "1-1") {
+        const prevYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - 1);
+        const curYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+        const nextYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + 1);
+        addLunarHoliday(prevYmd, "설날 연휴");
+        addLunarHoliday(curYmd, "설날");
+        addLunarHoliday(nextYmd, "설날 연휴");
+        seollalDays.push(prevYmd, curYmd, nextYmd);
+      } else if (md === "4-8") {
+        const curYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+        addLunarHoliday(curYmd, "부처님오신날");
+        if (curYmd.startsWith(`${year}-`)) {
+          const dow = new Date(ts).getUTCDay();
+          if (dow === 0 || dow === 6) subCandidates.push(curYmd);
+        }
+      } else if (md === "8-15") {
+        const prevYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - 1);
+        const curYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+        const nextYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + 1);
+        addLunarHoliday(prevYmd, "추석 연휴");
+        addLunarHoliday(curYmd, "추석");
+        addLunarHoliday(nextYmd, "추석 연휴");
+        chuseokDays.push(prevYmd, curYmd, nextYmd);
+      }
+    }
+
+    // 설날·추석 연휴는 일요일과 겹칠 때 대체공휴일 적용
+    [seollalDays, chuseokDays].forEach((group) => {
+      const hasSunday = group.some((d) => d.startsWith(`${year}-`) && parseHolidayDateParts(d).dow === 0);
+      if (hasSunday) {
+        const last = group.filter((d) => d.startsWith(`${year}-`)).pop();
+        if (last) subCandidates.push(last);
+      }
+    });
+
+    // 대체공휴일 배정 (해당일 이후 첫 번째 비공휴일 평일)
+    subCandidates.sort();
+    for (const baseYmd of subCandidates) {
+      const p = parseHolidayDateParts(baseYmd);
+      for (let offset = 1; offset <= 10; offset += 1) {
+        const candYmd = formatHolidayYmd(p.year, p.monthIdx, p.day + offset);
+        if (!candYmd.startsWith(`${year}-`)) break;
+        const cDow = parseHolidayDateParts(candYmd).dow;
+        if (cDow !== 0 && cDow !== 6 && !holidays.has(candYmd)) {
+          holidays.set(candYmd, "대체공휴일");
+          break;
+        }
+      }
+    }
+
+    holidayYearCache.set(year, holidays);
+    return holidays;
+  }
+
+  function getKoreanHolidayName(dateStr) {
+    if (!dateStr) return "";
+    const { year } = parseHolidayDateParts(dateStr);
+    return getKoreanHolidaysForYear(year).get(dateStr) || "";
+  }
 
   function getKstWeekday(dateStr) {
     return new Date(`${dateStr}T12:00:00Z`).getUTCDay();
@@ -1157,6 +1303,7 @@
       weekdays: normalizeWeekdays(raw?.weekdays),
       memo: raw?.memo ?? "",
       enabled: raw?.enabled !== false,
+      skip_holidays: Boolean(raw?.skip_holidays),
       created_at: raw?.created_at || null,
       updated_at: raw?.updated_at || null
     };
@@ -1193,6 +1340,7 @@
 
     const appliedSet = new Set(appliedIds);
     const dow = getKstWeekday(dateStr);
+    const isHoliday = Boolean(getKoreanHolidayName(dateStr));
     const todayStr = todayKst();
     const nowMin = nowKstMinutes();
     const dayList = loadLocalSchedules(dateStr);
@@ -1200,6 +1348,7 @@
 
     for (const tpl of templates) {
       if (!tpl.weekdays.includes(dow)) continue;
+      if (tpl.skip_holidays && isHoliday) continue;
 
       const startMin = tpl.start_time ? hhmmToMinutes(tpl.start_time) : null;
       const matchingExisting = dayList.find((item) => {
@@ -1287,7 +1436,8 @@
       duration_min: clampInt(payload?.duration_min, 0, 1440, 30),
       weekdays: normalizeWeekdays(payload?.weekdays),
       memo: payload?.memo ? String(payload.memo) : null,
-      enabled: payload?.enabled !== false
+      enabled: payload?.enabled !== false,
+      skip_holidays: Boolean(payload?.skip_holidays)
     };
 
     const settings = getSettings();
@@ -1329,6 +1479,7 @@
     if ("weekdays" in patch) updateBody.weekdays = normalizeWeekdays(patch.weekdays);
     if ("memo" in patch) updateBody.memo = patch.memo ? String(patch.memo) : null;
     if ("enabled" in patch) updateBody.enabled = Boolean(patch.enabled);
+    if ("skip_holidays" in patch) updateBody.skip_holidays = Boolean(patch.skip_holidays);
 
     const settings = getSettings();
     if (settings.mode === "supabase") {
@@ -1586,6 +1737,9 @@
     kstMinutesToIso,
     hhmmToMinutes,
     minutesToHhmm,
+    getKstWeekday,
+    getKoreanHolidaysForYear,
+    getKoreanHolidayName,
     getSettings,
     saveSettings,
     getSupabaseClient,

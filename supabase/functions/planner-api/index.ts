@@ -872,7 +872,7 @@ async function handle(req: Request): Promise<Response> {
 }
 
 const ROUTINE_SELECT =
-  'id, title, type, start_time, duration_min, weekdays, memo, enabled, created_at, updated_at'
+  'id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, created_at, updated_at'
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 function parseWeekdaysField(raw: unknown, fields: Record<string, string>): number[] {
@@ -935,6 +935,15 @@ async function createRoutine(req: Request) {
   const weekdays =
     body.weekdays === undefined ? [0, 1, 2, 3, 4, 5, 6] : parseWeekdaysField(body.weekdays, fields)
 
+  let skipHolidays = false
+  if (body.skip_holidays !== undefined) {
+    if (typeof body.skip_holidays !== 'boolean') {
+      fields.skip_holidays = 'skip_holidays는 boolean 값이어야 합니다.'
+    } else {
+      skipHolidays = body.skip_holidays
+    }
+  }
+
   if (Object.keys(fields).length > 0) {
     throw new ApiError(400, 'VALIDATION_ERROR', Object.values(fields)[0], fields)
   }
@@ -949,6 +958,7 @@ async function createRoutine(req: Request) {
       weekdays,
       memo: typeof body.memo === 'string' && body.memo.trim() ? body.memo : null,
       enabled: body.enabled === undefined ? true : Boolean(body.enabled),
+      skip_holidays: skipHolidays,
     })
     .select(ROUTINE_SELECT)
     .single()
@@ -1021,6 +1031,13 @@ async function updateRoutine(req: Request, id: string) {
   }
   if ('enabled' in body) {
     updateBody.enabled = Boolean(body.enabled)
+  }
+  if ('skip_holidays' in body) {
+    if (typeof body.skip_holidays !== 'boolean') {
+      fields.skip_holidays = 'skip_holidays는 boolean 값이어야 합니다.'
+    } else {
+      updateBody.skip_holidays = body.skip_holidays
+    }
   }
 
   if (Object.keys(fields).length > 0) {

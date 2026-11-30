@@ -4834,6 +4834,17 @@ html[data-theme="light"] .modal-backdrop {
   font-weight: 700;
 }
 
+.routine-holiday-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--now-soft);
+  color: var(--sun-color);
+  font-size: 10px;
+  font-weight: 700;
+}
+
 .routine-add-form {
   display: flex;
   flex-direction: column;
