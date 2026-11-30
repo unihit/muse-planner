@@ -562,13 +562,26 @@
     return d - daySpan;
   }
 
+  function shouldTrimLateEmptyHalfHour() {
+    if (!prefs.earlyCollapsed || getEarlyStartMin() !== 0) return false;
+    const earlyEndMin = getEarlyEndMin();
+    return !schedules.some((ev) => {
+      if (!ev.hasStartAt || ev.startMin < earlyEndMin) return false;
+      return ev.type === "reminder" ? ev.startMin >= 1410 : ev.visualEndMin > 1410;
+    });
+  }
+
+  function getCollapseStartDisplayMin() {
+    const earlyStartMin = getEarlyStartMin();
+    const earlyEndMin = getEarlyEndMin();
+    return 1440 - earlyEndMin + earlyStartMin - (shouldTrimLateEmptyHalfHour() ? 30 : 0);
+  }
+
   function displayMinToY(d) {
     if (!prefs.earlyCollapsed) {
       return d * prefs.pxPerMin;
     }
-    const earlyStartMin = getEarlyStartMin();
-    const earlyEndMin = getEarlyEndMin();
-    const dCollapseStart = 1440 - earlyEndMin + earlyStartMin;
+    const dCollapseStart = getCollapseStartDisplayMin();
     if (d <= dCollapseStart) {
       return d * prefs.pxPerMin;
     }
@@ -598,11 +611,10 @@
 
   function yToMin(y) {
     const earlyStartMin = getEarlyStartMin();
-    const earlyEndMin = getEarlyEndMin();
     if (!prefs.earlyCollapsed) {
       return fromDisplayMin(clamp(y / prefs.pxPerMin, 0, 1440));
     }
-    const dCollapseStart = 1440 - earlyEndMin + earlyStartMin;
+    const dCollapseStart = getCollapseStartDisplayMin();
     const collapsedTop = dCollapseStart * prefs.pxPerMin;
     if (y < collapsedTop) {
       return fromDisplayMin(clamp(y / prefs.pxPerMin, 0, dCollapseStart));
@@ -612,8 +624,7 @@
 
   function getTimelineTotalHeight() {
     if (!prefs.earlyCollapsed) return 1440 * prefs.pxPerMin;
-    const collapsedSpan = getEarlyEndMin() - getEarlyStartMin();
-    return (1440 - collapsedSpan) * prefs.pxPerMin + COLLAPSED_EARLY_HEIGHT;
+    return getCollapseStartDisplayMin() * prefs.pxPerMin + COLLAPSED_EARLY_HEIGHT;
   }
 
   /* -------------------- 상태 분류 & 컬럼 배치 -------------------- */
@@ -2656,13 +2667,15 @@
     const earlyEndHour = Math.round(earlyEndMin / 60);
     const earlyStartLabel = `${String(earlyStartHour).padStart(2, "0")}:00`;
     const earlyEndLabel = `${String(earlyEndHour).padStart(2, "0")}:00`;
+    const trimLateHalf = shouldTrimLateEmptyHalfHour();
     const hourPx = 60 * prefs.pxPerMin;
 
     const gridFrag = document.createDocumentFragment();
     const appendHourRow = (h) => {
       const row = document.createElement("div");
-      row.className = "hour-row";
-      row.style.height = `${hourPx}px`;
+      const isHalfHour = h === 23 && trimLateHalf;
+      row.className = isHalfHour ? "hour-row is-half-hour" : "hour-row";
+      row.style.height = `${isHalfHour ? 30 * prefs.pxPerMin : hourPx}px`;
       row.innerHTML = `<span class="hour-label">${String(h).padStart(2, "0")}:00</span>`;
       gridFrag.appendChild(row);
     };
@@ -2686,7 +2699,10 @@
       const banner = document.createElement("div");
       banner.className = "early-collapsed-banner";
       banner.style.height = `${COLLAPSED_EARLY_HEIGHT}px`;
-      banner.innerHTML = `<span>🌙 새벽 ${earlyStartLabel} ~ ${earlyEndLabel} 접힘 (클릭해 펼치기${earlyCount ? ` · 일정 ${earlyCount}개` : ""})</span>`;
+      const bannerRangeLabel = trimLateHalf
+        ? `23:30 ~ ${earlyEndLabel}`
+        : `새벽 ${earlyStartLabel} ~ ${earlyEndLabel}`;
+      banner.innerHTML = `<span>🌙 ${bannerRangeLabel} 접힘 (클릭해 펼치기${earlyCount ? ` · 일정 ${earlyCount}개` : ""})</span>`;
       banner.addEventListener("click", () => {
         prefs.earlyCollapsed = false;
         PlannerAPI.savePrefs(prefs);

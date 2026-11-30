@@ -1800,6 +1800,10 @@ html[data-theme="light"] .reminder-pill-time {
   pointer-events: none;
 }
 
+.hour-row.is-half-hour::after {
+  display: none;
+}
+
 html[data-theme="light"] .hour-row {
   border-bottom-color: rgba(15, 23, 42, 0.1);
 }
