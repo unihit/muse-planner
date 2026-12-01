@@ -10,6 +10,19 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
+  const APP_VERSION = "v1.0.0";
+  const APP_CHANGELOG = [
+    {
+      version: "v1.0.0",
+      date: "2026-12-01",
+      items: [
+        "설정 모달 내 앱 버전 표기 및 버전별 업데이트 내역 추가",
+        "배포 에셋 변경 자동 감지 및 새 버전 업데이트 배너 지원",
+        "시간 미정 할 일 빠른 추가 입력 UI 단순화",
+        "반복 루틴 공휴일 건너뛰기 및 월간 리포트 건너뛰기·일정 조정 지원"
+      ]
+    }
+  ];
   const TYPE_META = {
     schedule: { label: "일정", badge: "일정", icon: "📅", color: "#3b82f6" },
     task: { label: "할 일", badge: "할 일", icon: "✅", color: "#10b981" },
@@ -291,6 +304,9 @@
     settingsRoutineSection: document.getElementById("settingsRoutineSection"),
     settingsPresetSection: document.getElementById("settingsPresetSection"),
     settingsAccountSection: document.getElementById("settingsAccountSection"),
+    appVersionBadge: document.getElementById("appVersionBadge"),
+    appChangelogList: document.getElementById("appChangelogList"),
+    settingsFooterVersion: document.getElementById("settingsFooterVersion"),
     applyRoutinesNowBtn: document.getElementById("applyRoutinesNowBtn"),
     routineManageList: document.getElementById("routineManageList"),
     addRoutineForm: document.getElementById("addRoutineForm"),
@@ -5514,7 +5530,36 @@
     }
   }
 
+  function renderAppVersionInfo() {
+    if (el.appVersionBadge) {
+      el.appVersionBadge.textContent = APP_VERSION;
+    }
+    if (el.settingsFooterVersion) {
+      el.settingsFooterVersion.textContent = APP_VERSION;
+    }
+    if (!el.appChangelogList) return;
+    el.appChangelogList.innerHTML = APP_CHANGELOG.map((entry, idx) => {
+      const latestBadge = idx === 0
+        ? `<span class="version-changelog-latest">최신</span>`
+        : "";
+      const itemsHtml = (entry.items || [])
+        .map((text) => `<li>${escapeHtml(text)}</li>`)
+        .join("");
+      return `
+        <div class="version-changelog-item">
+          <div class="version-changelog-head">
+            <span class="version-changelog-tag">${escapeHtml(entry.version)}</span>
+            ${latestBadge}
+            <span class="version-changelog-date">${escapeHtml(entry.date || "")}</span>
+          </div>
+          <ul class="version-changelog-ul">${itemsHtml}</ul>
+        </div>
+      `;
+    }).join("");
+  }
+
   function openApiSettingsModal(scrollSectionEl = null) {
+    renderAppVersionInfo();
     updateSupabaseAuthUi();
     renderPresetManager();
     applyPrefsToUI();
