@@ -6819,10 +6819,12 @@
     if (!el.updateBanner) return;
 
     const UPDATE_CHECK_INTERVAL_MS = 60 * 1000;
+    const TRACKED_ASSET_PATHS = ["./index.html", "./css/style.css", "./js/app.js", "./js/api.js"];
     let updateAvailable = false;
     let updateDismissed = false;
     let updateCheckInFlight = false;
     let lastUpdateCheckAt = 0;
+    let baselineAssetSignature = "";
 
     function readBundleSignature(doc) {
       if (!doc) return "";
@@ -6836,6 +6838,33 @@
 
     const loadedSignature = readBundleSignature(document);
 
+    async function fetchAssetSignature() {
+      const tokens = await Promise.all(
+        TRACKED_ASSET_PATHS.map(async (assetPath) => {
+          const url = new URL(assetPath, window.location.href);
+          url.searchParams.set("deploy-check", String(Date.now()));
+          const res = await fetch(url.toString(), { method: "HEAD", cache: "no-store" });
+          if (!res.ok) return "";
+          const etag = res.headers.get("etag") || "";
+          if (etag) return etag;
+          const lastModified = res.headers.get("last-modified") || "";
+          const contentLength = res.headers.get("content-length") || "";
+          return lastModified ? `${lastModified}:${contentLength}` : "";
+        })
+      );
+      if (tokens.some((t) => !t)) return "";
+      return tokens.join("|");
+    }
+
+    async function initBaselineAssetSignature() {
+      if (window.location.protocol === "file:") return;
+      try {
+        baselineAssetSignature = await fetchAssetSignature();
+      } catch {
+        // 오프라인 상태면 이후 첫 온라인 체크 시 기준 시그니처를 기록한다.
+      }
+    }
+
     function showUpdateBanner() {
       updateAvailable = true;
       if (!updateDismissed) {
@@ -6846,7 +6875,7 @@
     async function checkForAppUpdate() {
       if (window.location.protocol === "file:") return;
       if (updateAvailable || updateCheckInFlight) return;
-      if (!loadedSignature) return;
+      if (!loadedSignature && !baselineAssetSignature) return;
       if (Date.now() - lastUpdateCheckAt < UPDATE_CHECK_INTERVAL_MS) return;
 
       updateCheckInFlight = true;
@@ -6855,13 +6884,27 @@
         window.__museSwRegistration?.update?.().catch(() => {});
         const checkUrl = new URL("./index.html", window.location.href);
         checkUrl.searchParams.set("deploy-check", String(Date.now()));
-        const response = await fetch(checkUrl.toString(), { cache: "no-store" });
-        if (!response.ok) return;
-        const html = await response.text();
-        const parsed = new DOMParser().parseFromString(html, "text/html");
-        const deployedSignature = readBundleSignature(parsed);
-        if (deployedSignature && deployedSignature !== loadedSignature) {
-          showUpdateBanner();
+        const [htmlRes, currentAssetSignature] = await Promise.all([
+          fetch(checkUrl.toString(), { cache: "no-store" }),
+          fetchAssetSignature().catch(() => "")
+        ]);
+
+        if (htmlRes.ok && loadedSignature) {
+          const html = await htmlRes.text();
+          const parsed = new DOMParser().parseFromString(html, "text/html");
+          const deployedSignature = readBundleSignature(parsed);
+          if (deployedSignature && deployedSignature !== loadedSignature) {
+            showUpdateBanner();
+            return;
+          }
+        }
+
+        if (currentAssetSignature) {
+          if (!baselineAssetSignature) {
+            baselineAssetSignature = currentAssetSignature;
+          } else if (currentAssetSignature !== baselineAssetSignature) {
+            showUpdateBanner();
+          }
         }
       } catch {
         // 네트워크가 없으면 다음 확인 때 다시 시도한다.
@@ -6900,7 +6943,12 @@
         void checkForAppUpdate();
       }
     });
+    window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void checkForAppUpdate();
+      }
+    }, UPDATE_CHECK_INTERVAL_MS);
 
-    void checkForAppUpdate();
+    void initBaselineAssetSignature();
   })();
 })();
