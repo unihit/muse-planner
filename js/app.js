@@ -159,7 +159,6 @@
     modalUntimedChips: document.getElementById("modalUntimedChips"),
     addStagedForm: document.getElementById("addStagedForm"),
     newStagedTitle: document.getElementById("newStagedTitle"),
-    newStagedType: document.getElementById("newStagedType"),
     untimedSection: document.getElementById("untimedSection"),
     untimedCollapseBtn: document.getElementById("untimedCollapseBtn"),
     carryOverBtn: document.getElementById("carryOverBtn"),
@@ -2328,7 +2327,7 @@
       animateListReorder(el.untimedList, () => {
         el.untimedList.innerHTML = "";
         if (!untimed.length) {
-          el.untimedList.innerHTML = `<div class="empty-hint">시간 미정 일정이 없습니다.<br/>위에서 추가하거나 타임라인에서 빼오세요.</div>`;
+          el.untimedList.innerHTML = `<div class="empty-hint">시간 미정 할 일이 없습니다.<br/>위에서 추가하거나 타임라인에서 빼오세요.</div>`;
           return;
         }
         for (const item of untimed) {
@@ -6103,12 +6102,11 @@
       });
     }
 
-    // 좌측 시간 미정 추가
+    // 좌측 시간 미정 할 일 추가
     el.addStagedForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = el.newStagedTitle.value.trim();
       if (!title) return;
-      const type = el.newStagedType.value || "task";
       try {
         el.newStagedTitle.value = "";
         await createScheduleAndRecord(
@@ -6117,11 +6115,11 @@
             start_at: null,
             end_at: null,
             title,
-            type,
+            type: "task",
             source: "app",
             memo: ""
           },
-          "시간 미정 일정을 등록했습니다."
+          "시간 미정 할 일을 등록했습니다."
         );
       } catch (err) {
         showToast(`등록 실패: ${err.message}`, "⚠️");
