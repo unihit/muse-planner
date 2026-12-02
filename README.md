@@ -1,7 +1,7 @@
 # Muse Elastic Planner
 
-기존 Supabase 프로젝트(`agent-api` Edge Function)의 `/v1/schedules` 엔드포인트와 연동되는 **GitHub Pages용 정적 일간 타임라인 웹앱**입니다.  
-한국 시간(`Asia/Seoul`, UTC+9) 기준으로 일정을 세로 타임라인에 표시하며, 현재 시각 강조(`NOW`), 지난 일정 흐리게 표시, 알림(`reminder`) 하이라이트, 드래그 앤 드롭 시간 변경, 완료 체크(`PATCH`), 날짜 전환, 일정 추가·삭제를 지원합니다.
+한국 시간(`Asia/Seoul`, UTC+9) 기준으로 동작하는 **GitHub Pages용 정적 탄성 타임라인 플래너 PWA**입니다.
+별도 빌드 도구 없이 Vanilla JS/HTML/CSS로 동작하며, **Supabase Auth + Realtime** 및 독립 **Supabase Edge Function(`planner-api`)**과 연동해 웹·모바일·Muse 에이전트가 일정을 실시간 동기화합니다.
 
 ---
 
@@ -9,48 +9,67 @@
 
 ```text
 muse-planner/
-├── index.html                   # 3단 Single-Viewport 타임라인 웹앱
-├── css/style.css                # 다크/라이트 테마 및 타임라인/알림/체크박스 스타일
-├── js/api.js                    # /v1/schedules REST 클라이언트 & KST 변환 어댑터
-├── js/app.js                    # 인터랙티브 타임라인 · 완료 체크 · 모달 엔진
-├── js/config.example.js         # 로컬 분리 설정 예시 (실제 비밀값은 포함하지 않음)
+├── index.html                               # 3단 Single-Viewport 타임라인 웹앱 & PWA
+├── stats.html                               # 월간 리포트 (달력 현황 · 주간 추이 · 미완료 정리)
+├── manifest.webmanifest                     # PWA 매니페스트
+├── sw.js                                    # Service Worker (네트워크 우선 + 오프라인 캐시 폴백)
+├── css/
+│   ├── style.css                            # 다크/라이트 테마, 타임라인, Dynamic Island, 반응형 스타일
+│   └── stats.css                            # 월간 리포트 스타일
+├── js/
+│   ├── api.js                               # Supabase Auth/PostgREST · 로컬 어댑터 · 공통 통계/URL 유틸
+│   ├── app.js                               # 타임라인 · 드래그/리사이즈 · Dynamic Island · 위젯/설정 엔진
+│   ├── stats.js                             # 월간 리포트 화면 컨트롤러
+│   └── dev-seed.js                          # 로컬 개발/테스트용 샘플 시드 유틸 (프로덕션 미포함)
 ├── backend/
-│   ├── schedules.sql            # Supabase Postgres `schedules` 테이블 마이그레이션 SQL
-│   └── agent-api-index.ts       # `agent-api` Edge Function 전체 코드 (/v1/schedules 포함)
+│   ├── schedules.sql                        # `schedules` 테이블 및 Realtime 마이그레이션
+│   ├── backlog.sql                          # 백로그(`date IS NULL`) 지원 마이그레이션
+│   ├── routines.sql                         # 반복 루틴(`routine_templates`) 및 자동 반영 RPC
+│   ├── routines_skip_holidays.sql           # 루틴 공휴일 건너뛰기 확장 마이그레이션
+│   └── ddays.sql                            # `planner_ddays` D-Day 카운트다운 테이블 마이그레이션
+├── supabase/functions/planner-api/
+│   └── index.ts                             # Muse 연동용 독립 Edge Function (`planner-api`)
+├── AGENTS.md                                # 저장소 작업 규칙 · 시맨틱 버저닝 가이드
 └── README.md
 ```
 
 ---
 
-## 2. API 주소 및 인증 토큰 보안 분리 방법
+## 2. 주요 기능
 
-정적 웹앱은 GitHub Pages 공개 저장소에 배포되므로, **API Base URL과 Bearer 토큰을 소스 코드(`index.html`, `js/api.js`, `js/config.example.js`)에 직접 넣지 않고 완전히 분리**했습니다.
-
-1. **GitHub Pages 사용 시 (권장 — `localStorage` 분리)**
-   - 웹앱 우측 상단 설정 배지(`로컬 모드` / `Agent API`)를 클릭합니다.
-   - `가계부 통합 Agent API`를 선택한 뒤 본인의 **API Base URL**과 **Bearer 토큰**을 입력합니다.
-   - 입력값은 사용자의 브라우저 `localStorage`(`muse_planner_api_settings_v2`)에만 저장되므로 GitHub 저장소나 빌드 결과물에 노출되지 않습니다.
-2. **로컬 개발 시 (`.gitignore` 분리)**
-   - `.gitignore`에 `js/config.local.js`, `*.local.js`, `.env`, `.env.*`가 등록되어 있습니다.
-   - 로컬 테스트 시 `js/config.example.js`를 참고하되, 실제 키나 `.env` 파일은 절대 커밋하지 않습니다.
+- **일간 탄성 타임라인 (KST)**: 드래그 생성/이동, 상·하 리사이즈, 연쇄 밀기 모드, 새벽 시간 접기, 빠른 블록 프리셋, 실행 취소(`Ctrl+Z`) 지원.
+- **좌측 도크 & 메모 URL 자동 링크**: 시간 미정 할 일(미배치), 배치 목록, 나중에 할 일(백로그), 오늘의 알림 모아보기, 어제 미완료 이월. 메모에 `http(s)://` URL이 포함되면 카드·타임라인·편집 모달에 바로 열기(`🔗`) 버튼이 표시됩니다.
+- **Dynamic Island**: 현재 진행 중/다음 일정/동시 진행 중첩 일정 전환, 시간 ±15m/+30m 연장, 즉시 시작/완료 체크, 라이브 토스트 모핑.
+- **우측 요약 & 보조 위젯**: 오늘 진행률·시간 예산(월간 리포트와 동일 기준), 뽀모도로 집중 타이머, 핵심 Top 3(MIT), D-Day 카운트다운, 데일리 미니 습관, 퀵 스크래치패드, 위젯 순서 드래그/버튼 편집.
+- **반복 루틴 & 공휴일 제외**: 요일별 자동 생성 및 대한민국 공휴일·대체공휴일 건너뛰기 옵션 지원.
+- **탭형 설정 모달 & 자동 저장**: `일반 / 루틴 / 프리셋 / 계정·정보` 4개 탭 구성, 모든 옵션 변경 즉시 자동 저장 및 앱 버전/변경 내역 제공.
+- **PWA & 업데이트 알림**: 배포 에셋 변경 자동 감지 배너 및 오프라인 캐시 폴백.
 
 ---
 
-## 3. Supabase 연동 규격 (`agent-api`)
+## 3. 인증 및 실행 모드
 
-- `GET /v1/schedules?date=YYYY-MM-DD`: 해당 날짜(`date` 생략 시 KST 오늘)의 일정 배열 조회 (`start_at` 오름차순, `null` 뒤로)
-- `GET /v1/schedules?from=YYYY-MM-DD&to=YYYY-MM-DD`: 기간 조회
-- `POST /v1/schedules`: 일정 등록 (`201`)
-- `PATCH /v1/schedules/:id`: 부분 수정 및 완료 체크 (`done: true` 시 `done_at` 자동 기록, `false` 시 `null`)
-- `DELETE /v1/schedules/:id`: 일정 삭제 (`204`)
+- **계정 동기화 모드 (Supabase)**: `ssen-ledger`와 동일한 Supabase 프로젝트의 이메일/비밀번호 로그인(`Supabase Auth`)을 사용하며 `localStorage`에 세션을 유지합니다. 로그인 시 일정·백로그·루틴·D-Day·화면 설정이 클라우드 및 Realtime으로 동기화됩니다.
+- **로컬 모드**: 로그인 없이 브라우저 `localStorage`만으로 모든 플래너 기능을 오프라인/테스트 용도로 사용할 수 있습니다. (`localhost` 등 로컬 개발 환경에서는 기본적으로 로컬 모드로 시작합니다.)
 
+---
 
-## 월간 리포트
+## 4. `planner-api` Edge Function 연동 규격 (Muse용)
 
-플래너 상단의 📊 버튼 또는 `stats.html`에서 월간 리포트를 엽니다. 별도 빌드 없이 기존 정적 서버에서 실행하며 동일한 로그인 세션·로컬 데이터·테마 설정을 사용합니다.
+`supabase/functions/planner-api/index.ts`는 `Authorization: Bearer <AGENT_API_KEY>` 인증을 사용하며 아래 엔드포인트를 제공합니다.
 
-- 월 선택, 날짜별 완료 현황, 날짜 상세, 주간 완료 추이, 지난 날짜 미완료 목록을 제공합니다.
-- 한국 시간의 배치 날짜를 기준으로 오늘까지의 일정·할 일을 집계합니다. 미래 일정·알림·날짜 없는 백로그는 핵심 지표에서 제외합니다.
-- 일정 완료 추적을 끄면 완료율에는 할 일만 포함됩니다. 시간 합계는 실제 작업 시간이 아닌 배정된 계획 시간이며 겹치는 항목도 각각 더합니다.
-- 날짜 상세와 미완료 항목에서 `index.html?date=YYYY-MM-DD`로 해당 날짜의 플래너를 열 수 있습니다.
-- 기록을 수정·이동·삭제하면 과거 통계도 달라집니다. 로컬 모드는 현재 브라우저의 기록만 표시합니다.
+- `GET /v1/health`, `GET /v1/realtime-config`
+- `GET /v1/schedules?date=YYYY-MM-DD` (또는 `?from=...&to=...`), `POST /v1/schedules`, `PATCH /v1/schedules/:id`, `DELETE /v1/schedules/:id`
+- `GET /v1/backlog`, `POST /v1/backlog`
+- `GET /v1/routines`, `POST /v1/routines`, `PATCH /v1/routines/:id`, `DELETE /v1/routines/:id`
+- `GET /v1/ddays`, `POST /v1/ddays`, `PATCH /v1/ddays/:id`, `DELETE /v1/ddays/:id`
+
+---
+
+## 5. 월간 리포트 (`stats.html`)
+
+플래너 상단의 📊 버튼 또는 `stats.html`에서 월간 리포트를 엽니다.
+
+- 월 선택, 날짜별 완료 현황 달력, 날짜 상세, 주간 완료 추이, 지난 날짜 미완료 항목(다른 날로 미루기 / 건너뛰기 / 되돌리기)을 제공합니다.
+- 한국 시간(KST)의 배치 날짜를 기준으로 오늘까지의 일정·할 일을 집계하며, 미래 일정·알림·건너뛴 항목·날짜 없는 백로그는 완료율 집계에서 제외합니다.
+- 메인 화면의 오늘 진행률·Dynamic Island와 동일한 집계 기준(`trackScheduleDone` 설정 반영)을 사용합니다.

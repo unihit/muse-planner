@@ -20,22 +20,8 @@
     weekday: 'long'
   });
   const skipped = api.isScheduleSkipped;
-  const eligible = (item) => item.type === 'task' || (item.type === 'schedule' && prefs.trackScheduleDone !== false);
-  const statistics = (rows) => {
-    const activeRows = rows.filter((item) => !skipped(item));
-    const skippedCount = rows.filter((item) => eligible(item) && skipped(item)).length;
-    const targets = activeRows.filter((item) => eligible(item));
-    const done = targets.filter((item) => item.done);
-    const duration = (item) => item.start_at && item.end_at ? Math.max(0, (Date.parse(item.end_at) - Date.parse(item.start_at)) / 60000) || 0 : 0;
-    return {
-      total: targets.length,
-      done: done.length,
-      skipped: skippedCount,
-      rate: targets.length ? Math.round(done.length / targets.length * 100) : null,
-      planned: activeRows.reduce((sum, item) => sum + duration(item), 0),
-      completed: done.reduce((sum, item) => sum + duration(item), 0)
-    };
-  };
+  const eligible = (item) => api.isCompletionEligible(item, prefs);
+  const statistics = (rows) => api.computeCompletionStats(rows, prefs);
   const hours = (minutes) => `${(minutes / 60).toLocaleString('ko-KR', { maximumFractionDigits: 1 })}시간`;
   const lastDay = (value) => `${value}-${new Date(Date.UTC(Number(value.slice(0, 4)), Number(value.slice(5)), 0)).getUTCDate()}`;
   const rowsOn = (date) => items.filter((item) => item.date === date);

@@ -10,8 +10,18 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.0.1";
+  const APP_VERSION = "v1.1.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.1.0",
+      date: "2026-12-03",
+      items: [
+        "유튜브 볼 리스트 위젯 제거 및 메모 URL 자동 링크 열기 버튼 지원",
+        "오늘 진행률 위젯·Dynamic Island·월간 리포트 간 완료율 집계 기준 통일",
+        "플래너 설정 모달을 4개 탭(일반·루틴·프리셋·계정·정보) 및 자동 저장으로 개편",
+        "미사용 레거시 백엔드 파일 및 문서 정리"
+      ]
+    },
     {
       version: "v1.0.1",
       date: "2026-12-02",
@@ -63,7 +73,6 @@
   let carryOverCount = 0;
   let carryOverCheckToken = 0;
   let widgetsState = {
-    youtubeList: [],
     memo: "",
     mitList: [
       { slot: 1, text: "", done: false, scheduleId: null },
@@ -229,8 +238,10 @@
 
     widgetConfigBtn: document.getElementById("widgetConfigBtn"),
     completionPercent: document.getElementById("completionPercent"),
+    statTotalLabel: document.getElementById("statTotalLabel"),
     statTotalCount: document.getElementById("statTotalCount"),
     statDoneCount: document.getElementById("statDoneCount"),
+    statRemainingLabel: document.getElementById("statRemainingLabel"),
     statRemainingCount: document.getElementById("statRemainingCount"),
     timeBudgetSummary: document.getElementById("timeBudgetSummary"),
     typeBreakdownBars: document.getElementById("typeBreakdownBars"),
@@ -263,12 +274,6 @@
     newHabitTitle: document.getElementById("newHabitTitle"),
     newHabitTarget: document.getElementById("newHabitTarget"),
     habitList: document.getElementById("habitList"),
-    addYoutubeForm: document.getElementById("addYoutubeForm"),
-    newYtTitle: document.getElementById("newYtTitle"),
-    newYtUrl: document.getElementById("newYtUrl"),
-    newYtDuration: document.getElementById("newYtDuration"),
-    youtubeList: document.getElementById("youtubeList"),
-    ytCountBadge: document.getElementById("ytCountBadge"),
     dailyMemo: document.getElementById("dailyMemo"),
     memoSavedHint: document.getElementById("memoSavedHint"),
 
@@ -301,6 +306,7 @@
     snapHourGrid: document.getElementById("snapHourGrid"),
     editDone: document.getElementById("editDone"),
     editMemo: document.getElementById("editMemo"),
+    editMemoLinkPreview: document.getElementById("editMemoLinkPreview"),
     deleteEventModalBtn: document.getElementById("deleteEventModalBtn"),
 
     presetManageList: document.getElementById("presetManageList"),
@@ -318,6 +324,7 @@
     presetCancelEditBtn: document.getElementById("presetCancelEditBtn"),
 
     apiModal: document.getElementById("apiModal"),
+    settingsTabBar: document.getElementById("settingsTabBar"),
     settingsModalBody: document.getElementById("settingsModalBody"),
     settingsTimelineSection: document.getElementById("settingsTimelineSection"),
     settingsDisplaySection: document.getElementById("settingsDisplaySection"),
@@ -357,7 +364,6 @@
     settingsWidgetChecks: document.getElementById("settingsWidgetChecks"),
     resetPresetsBtn: document.getElementById("resetPresetsBtn"),
     resetAllPrefsBtn: document.getElementById("resetAllPrefsBtn"),
-    saveSettingsBtn: document.getElementById("saveSettingsBtn"),
     authGate: document.getElementById("authGate"),
     authGateForm: document.getElementById("authGateForm"),
     authGateEmail: document.getElementById("authGateEmail"),
@@ -569,14 +575,20 @@
     return escapeHtml(str).replace(/'/g, "&#39;");
   }
 
-  function sanitizeHttpUrl(raw) {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed) return "";
-    try {
-      const u = new URL(trimmed);
-      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
-    } catch {
-      return "";
+  function getItemLinkUrl(item) {
+    return PlannerAPI.extractFirstUrl(item?.memo);
+  }
+
+  function updateEditMemoLinkPreview() {
+    if (!el.editMemoLinkPreview) return;
+    const url = PlannerAPI.extractFirstUrl(el.editMemo?.value);
+    if (url) {
+      el.editMemoLinkPreview.href = url;
+      el.editMemoLinkPreview.title = `링크 열기: ${url}`;
+      el.editMemoLinkPreview.classList.remove("hidden");
+    } else {
+      el.editMemoLinkPreview.removeAttribute("href");
+      el.editMemoLinkPreview.classList.add("hidden");
     }
   }
 
@@ -2395,7 +2407,7 @@
       edit.textContent = editing ? "편집 완료" : "순서 편집";
     });
     document.getElementById("widgetOrderResetBtn").addEventListener("click", () => {
-      prefs.widgetOrder = ["summary", "pomodoro", "mit", "dday", "habits", "youtube", "memo"];
+      prefs.widgetOrder = ["summary", "pomodoro", "mit", "dday", "habits", "memo"];
       save("기본 위젯 순서로 복원했습니다.");
     });
     applyWidgetOrder();
@@ -2550,7 +2562,7 @@
       untimed
         .map(
           (s) =>
-            `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`
+            `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
         )
         .join("|");
     if (el.untimedList.dataset.renderKey !== untimedKey) {
@@ -2565,6 +2577,7 @@
         for (const item of untimed) {
           const checkable = isItemCheckable(item);
           const itemDone = isEffectiveDone(item);
+          const linkUrl = getItemLinkUrl(item);
           const card = document.createElement("div");
           card.className = `dock-card ${itemDone ? "is-done" : ""}`;
           card.dataset.id = item.id;
@@ -2579,12 +2592,17 @@
             <div class="dock-card-meta">
               <span>${TYPE_META[item.type]?.label || "일정"}</span>
               <div class="dock-card-actions">
+                ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
                 <button type="button" class="mini-btn place-btn" title="빈 시간에 배치">+ 배치</button>
                 <button type="button" class="mini-btn defer-btn" title="나중에 할 일(백로그)로 보관">📦</button>
                 <button type="button" class="mini-btn del del-btn" title="삭제">✕</button>
               </div>
             </div>
           `;
+
+          card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+          });
 
           card.querySelector(".event-check")?.addEventListener("change", (e) => {
             toggleScheduleDone(item.id, e.target.checked);
@@ -2612,7 +2630,7 @@
           });
 
           card.addEventListener("dragstart", (e) => {
-            if (e.target.closest("button, input")) {
+            if (e.target.closest("button, input, a")) {
               e.preventDefault();
               return;
             }
@@ -2660,7 +2678,7 @@
           placedFiltered
             .map(
               (s) =>
-                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}`
+                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
             )
             .join("|");
         if (el.placedList.dataset.renderKey !== placedKey) {
@@ -2679,6 +2697,7 @@
             for (const item of placedFiltered) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
+              const linkUrl = getItemLinkUrl(item);
               const card = document.createElement("div");
               card.className = `dock-card is-placed ${itemDone ? "is-done" : ""}`;
               card.dataset.id = item.id;
@@ -2698,11 +2717,16 @@
                 <div class="dock-card-meta">
                   <span><span class="placed-time-badge">${escapeHtml(timeLabel)}</span> · ${TYPE_META[item.type]?.label || "일정"}</span>
                   <div class="dock-card-actions">
+                    ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
                     <button type="button" class="mini-btn jump-btn" title="타임라인에서 보기">📍</button>
                     <button type="button" class="mini-btn unplace-btn" title="미배치 목록으로 옮기기">↩️</button>
                   </div>
                 </div>
               `;
+
+              card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
+                e.stopPropagation();
+              });
 
               card.querySelector(".event-check")?.addEventListener("change", (e) => {
                 toggleScheduleDone(item.id, e.target.checked);
@@ -2727,7 +2751,7 @@
               });
 
               card.addEventListener("dragstart", (e) => {
-                if (e.target.closest("button, input")) {
+                if (e.target.closest("button, input, a")) {
                   e.preventDefault();
                   return;
                 }
@@ -2775,7 +2799,7 @@
         const backlogKey = backlogSorted
           .map(
             (s) =>
-              `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`
+              `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
           )
           .join("|");
         if (el.backlogList.dataset.renderKey !== backlogKey) {
@@ -2790,6 +2814,7 @@
             for (const item of backlogSorted) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
+              const linkUrl = getItemLinkUrl(item);
               const card = document.createElement("div");
               card.className = `dock-card is-backlog ${itemDone ? "is-done" : ""}`;
               card.dataset.id = item.id;
@@ -2804,11 +2829,16 @@
                 <div class="dock-card-meta">
                   <span>${TYPE_META[item.type]?.label || "할 일"}</span>
                   <div class="dock-card-actions">
+                    ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
                     <button type="button" class="mini-btn to-today-btn" title="오늘 미배치 목록으로 옮기기">📌 오늘</button>
                     <button type="button" class="mini-btn del del-btn" title="삭제">✕</button>
                   </div>
                 </div>
               `;
+
+              card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
+                e.stopPropagation();
+              });
 
               card.querySelector(".event-check")?.addEventListener("change", (e) => {
                 toggleScheduleDone(item.id, e.target.checked);
@@ -2829,7 +2859,7 @@
               });
 
               card.addEventListener("dragstart", (e) => {
-                if (e.target.closest("button, input")) {
+                if (e.target.closest("button, input, a")) {
                   e.preventDefault();
                   return;
                 }
@@ -2868,7 +2898,7 @@
       reminders
         .map(
           (s) =>
-            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}`
+            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}:${getItemLinkUrl(s) || ""}`
         )
         .join("|");
     if (el.reminderHighlightList.dataset.renderKey !== remindersKey) {
@@ -2881,13 +2911,19 @@
         }
         const remindersFrag = document.createDocumentFragment();
         for (const rem of reminders) {
+          const linkUrl = getItemLinkUrl(rem);
           const card = document.createElement("div");
           card.className = `reminder-pill-card ${rem.done ? "is-done" : ""}`;
           card.dataset.id = rem.id;
           card.innerHTML = `
             <span class="reminder-pill-time">${rem.hasStartAt ? minToTimeStr(rem.startMin) : "미정"}</span>
             <span class="reminder-pill-title" title="${escapeAttr(rem.title)}">${escapeHtml(rem.title)}</span>
+            ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
           `;
+
+          card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
+            e.stopPropagation();
+          });
 
           card.querySelector(".reminder-pill-title").addEventListener("click", (e) => {
             e.stopPropagation();
@@ -3070,6 +3106,8 @@
         ev.source === "muse" ? `<span class="badge-src is-muse">Muse</span>` : "";
       const routineBadge =
         ev.template_id ? `<span class="badge-routine" title="반복 루틴에서 자동 생성됨">🔁</span>` : "";
+      const linkUrl = getItemLinkUrl(ev);
+      const linkBadge = linkUrl ? `<span class="badge-link" title="메모에 링크 포함">🔗</span>` : "";
 
       block.innerHTML = `
         <div class="resize-handle top" title="위로 끌어 시작 시각 조절"></div>
@@ -3079,6 +3117,7 @@
           <div class="event-badges">
             ${isNow ? `<span class="badge-now">NOW</span>` : ""}
             ${routineBadge}
+            ${linkBadge}
             ${reminderBadge}
             ${typeBadge}
             ${srcBadge}
@@ -3094,11 +3133,12 @@
           <div class="event-quick-info">
             <div class="event-quick-title-row">
               <span class="event-quick-title">${PlannerAPI.isScheduleSkipped(ev) ? "↷ 건너뜀 · " : ""}${escapeHtml(ev.title)}</span>
-              <div class="event-quick-badges">${routineBadge}${typeBadge}${srcBadge}</div>
+              <div class="event-quick-badges">${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
             </div>
             <div class="event-quick-time">${escapeHtml(timeText)}</div>
           </div>
           <div class="event-quick-btns">
+            ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="q-btn q-icon q-link" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
             <button type="button" class="q-btn" data-act="minus15" title="15분 줄이기">-15m</button>
             <button type="button" class="q-btn" data-act="plus15" title="15분 늘리기">+15m</button>
             <button type="button" class="q-btn q-icon" data-act="edit" title="편집" aria-label="일정 편집">
@@ -3125,6 +3165,7 @@
         btn.addEventListener("pointerdown", (e) => e.stopPropagation());
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
+          if (btn.classList.contains("q-link")) return;
           handleQuickAction(ev.id, btn.dataset.act);
         });
       });
@@ -3899,19 +3940,6 @@
               endMin: payload.type === "reminder" ? null : dropEnd
             });
           }
-        } else if (payload.kind === "youtube") {
-          await createScheduleAndRecord(
-            {
-              date: currentDate,
-              start_at: PlannerAPI.kstMinutesToIso(currentDate, dropStart),
-              end_at: PlannerAPI.kstMinutesToIso(currentDate, Math.min(1440, dropStart + (payload.durationMin || 30))),
-              title: payload.title,
-              type: "schedule",
-              source: "app",
-              memo: payload.url || ""
-            },
-            `${minToTimeStr(dropStart)}에 유튜브 시청 일정을 등록했습니다.`
-          );
         } else if (payload.kind === "preset") {
           await createScheduleAndRecord({
             date: currentDate,
@@ -4276,9 +4304,8 @@
       el.nowStartNowBtn.onclick = (e) => { e.stopPropagation(); startScheduleNow(nextEv); };
       el.nowJumpBtn.onclick = (e) => { e.stopPropagation(); jumpToSchedule(nextEv); };
     } else {
-      const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
-      const doneCnt = completable.filter((e) => e.done).length;
-      const donePct = completable.length ? Math.round((doneCnt / completable.length) * 100) : 100;
+      const dayStats = PlannerAPI.computeCompletionStats(schedules, prefs);
+      const donePct = dayStats.rate ?? 100;
 
       el.nowBanner.classList.remove("is-active");
       el.nowBannerLabel.textContent = isToday ? "FREE" : currentDate;
@@ -4288,7 +4315,7 @@
 
       el.islandTypeBadge.textContent = isToday ? "대기" : currentDate;
       el.nowEventTime.textContent = "타임라인을 클릭하거나 '+ 새 일정' 추가";
-      el.islandElapsedText.textContent = `완료 ${doneCnt}/${completable.length}`;
+      el.islandElapsedText.textContent = `완료 ${dayStats.done}/${dayStats.total}`;
       el.nowProgressBar.style.width = `${donePct}%`;
 
       el.nowMinusBtn.classList.add("hidden");
@@ -4320,16 +4347,15 @@
 
     // 다음 일정 & 남은 알림 하단 스트립
     const upNextEv = nextEv;
+    const summaryStats = PlannerAPI.computeCompletionStats(schedules, prefs);
+    const targetNoun = prefs.trackScheduleDone !== false ? "항목" : "할 일";
 
     if (activeEv && upNextEv) {
       el.islandNextInfo.innerHTML = `<span>다음 · <strong>${escapeHtml(upNextEv.title)}</strong></span><span>${minToTimeStr(upNextEv.startMin)}</span>`;
     } else if (!activeEv && nextEv) {
-      const remainCnt = schedules.filter((e) => e.type === "task" && !e.done && !PlannerAPI.isScheduleSkipped(e)).length;
-      el.islandNextInfo.innerHTML = `<span>오늘 남은 미완료 할 일</span><span>${remainCnt}건</span>`;
+      el.islandNextInfo.innerHTML = `<span>오늘 남은 미완료 ${targetNoun}</span><span>${summaryStats.remaining}건</span>`;
     } else {
-      const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
-      const doneCnt = completable.filter((e) => e.done).length;
-      el.islandNextInfo.innerHTML = `<span>이후 예정된 일정 없음</span><span>할 일 ${completable.length}건 중 ${doneCnt}건 완료</span>`;
+      el.islandNextInfo.innerHTML = `<span>이후 예정된 일정 없음</span><span>${targetNoun} ${summaryStats.total}건 중 ${summaryStats.done}건 완료</span>`;
     }
 
     const remEv =
@@ -5120,19 +5146,21 @@
   }
 
   function renderSummaryWidget(todayStr = PlannerAPI.todayKst(), nowMin = getNowKstMinutes()) {
-    const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
-    const doneCount = completable.filter((e) => e.done).length;
-    const remainCount = completable.length - doneCount;
-    const pct = completable.length ? Math.round((doneCount / completable.length) * 100) : 0;
+    const dayStats = PlannerAPI.computeCompletionStats(schedules, prefs);
+    const pct = dayStats.total ? dayStats.rate : 0;
+    const trackScheduleDone = prefs.trackScheduleDone !== false;
 
+    if (el.statTotalLabel) el.statTotalLabel.textContent = trackScheduleDone ? "완료 대상" : "전체 할 일";
+    if (el.statRemainingLabel) el.statRemainingLabel.textContent = trackScheduleDone ? "남은 항목" : "남은 할 일";
     el.completionPercent.textContent = `${pct}%`;
-    el.statTotalCount.textContent = `${completable.length}개`;
-    el.statDoneCount.textContent = `${doneCount}개`;
-    el.statRemainingCount.textContent = `${remainCount}개`;
+    el.statTotalCount.textContent = `${dayStats.total}개`;
+    el.statDoneCount.textContent = `${dayStats.done}개`;
+    el.statRemainingCount.textContent = `${dayStats.remaining}개`;
 
     renderTimeBudgetSummary(todayStr, nowMin);
 
     const statsByType = {
+      schedule: { total: 0, done: 0 },
       task: { total: 0, done: 0 },
       reminder: { total: 0, done: 0 }
     };
@@ -5140,11 +5168,22 @@
       if (PlannerAPI.isScheduleSkipped(s)) continue;
       const bucket = statsByType[s.type];
       if (!bucket) continue;
+      if (s.type !== "reminder" && PlannerAPI.isScheduleSkipped(s)) continue;
       bucket.total += 1;
       if (s.type === "reminder") {
         const passed =
           s.hasStartAt &&
           (currentDate < todayStr || (currentDate === todayStr && s.startMin <= nowMin));
+        if (passed) bucket.done += 1;
+      } else if (s.type === "schedule" && !trackScheduleDone) {
+        const end =
+          s.hasEndAt && s.endMin !== null
+            ? s.endMin
+            : s.hasStartAt
+              ? s.startMin + getDefaultDurationMin()
+              : null;
+        const passed =
+          currentDate < todayStr || (currentDate === todayStr && end !== null && end <= nowMin);
         if (passed) bucket.done += 1;
       } else if (s.done) {
         bucket.done += 1;
@@ -5153,7 +5192,7 @@
 
     el.typeBreakdownBars.innerHTML = "";
     const breakdownFrag = document.createDocumentFragment();
-    for (const key of ["task", "reminder"]) {
+    for (const key of ["schedule", "task", "reminder"]) {
       const meta = TYPE_META[key];
       const { total, done } = statsByType[key] || { total: 0, done: 0 };
       const ratio = total ? Math.round((done / total) * 100) : 0;
@@ -5178,93 +5217,9 @@
     renderMitWidget();
     renderDdayWidget();
     renderHabitsWidget();
-    renderYoutubeList();
 
     if (document.activeElement !== el.dailyMemo) {
       el.dailyMemo.value = widgetsState.memo || "";
-    }
-  }
-
-  function renderYoutubeList() {
-    const list = widgetsState.youtubeList || [];
-    el.ytCountBadge.textContent = String(list.length);
-    el.youtubeList.innerHTML = "";
-
-    if (!list.length) {
-      el.youtubeList.innerHTML = `<div class="empty-hint">볼 유튜브 영상을 추가해 보세요</div>`;
-      return;
-    }
-
-    for (const yt of list) {
-      const safeUrl = sanitizeHttpUrl(yt.url);
-      const durMin = Math.max(5, Number(yt.durationMin) || 30);
-      const card = document.createElement("div");
-      card.className = `yt-card ${yt.done ? "is-done" : ""}`;
-      card.draggable = true;
-      card.innerHTML = `
-        <div class="yt-card-top">
-          <input type="checkbox" class="event-check" ${yt.done ? "checked" : ""} />
-          <div class="yt-title">${escapeHtml(yt.title)}</div>
-        </div>
-        <div class="yt-card-bottom">
-          <span>${durMin}분</span>
-          <div class="dock-card-actions">
-            ${safeUrl ? `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="mini-btn yt-link">열기</a>` : ""}
-            <button type="button" class="mini-btn schedule-yt-btn" title="일정으로 등록">📅</button>
-            <button type="button" class="mini-btn del del-yt-btn">✕</button>
-          </div>
-        </div>
-      `;
-
-      card.querySelector(".event-check").addEventListener("change", (e) => {
-        yt.done = e.target.checked;
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
-        renderYoutubeList();
-      });
-
-      card.querySelector(".schedule-yt-btn").addEventListener("click", async () => {
-        const startMin = findNextAvailableSlot(durMin);
-        try {
-          await createScheduleAndRecord(
-            {
-              date: currentDate,
-              start_at: PlannerAPI.kstMinutesToIso(currentDate, startMin),
-              end_at: PlannerAPI.kstMinutesToIso(currentDate, Math.min(1440, startMin + durMin)),
-              title: `📺 ${yt.title}`,
-              type: "schedule",
-              source: "app",
-              memo: safeUrl || ""
-            },
-            `${minToTimeStr(startMin)}에 유튜브 일정을 등록했습니다.`
-          );
-        } catch (err) {
-          showToast(`등록 실패: ${err.message}`, "⚠️");
-        }
-      });
-
-      card.querySelector(".del-yt-btn").addEventListener("click", () => {
-        widgetsState.youtubeList = list.filter((y) => y.id !== yt.id);
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
-        renderYoutubeList();
-      });
-
-      card.addEventListener("dragstart", (e) => {
-        activeHtmlDragPayload = {
-          kind: "youtube",
-          id: yt.id,
-          title: `📺 ${yt.title}`,
-          durationMin: durMin,
-          url: safeUrl || ""
-        };
-        e.dataTransfer.setData("text/plain", JSON.stringify(activeHtmlDragPayload));
-      });
-      card.addEventListener("dragend", () => {
-        activeHtmlDragPayload = null;
-        el.ghostPreview.classList.add("hidden");
-        scheduleFlushPendingRealtime();
-      });
-
-      el.youtubeList.appendChild(card);
     }
   }
 
@@ -5562,6 +5517,7 @@
     el.editEnd.value = minToTimeStr(Math.min(1439, endMin));
     el.editDone.checked = false;
     el.editMemo.value = "";
+    updateEditMemoLinkPreview();
     el.deleteEventModalBtn.classList.add("hidden");
     closeSnapTimePopover();
     syncTimeFieldsVisibility();
@@ -5594,6 +5550,7 @@
         : "";
     el.editDone.checked = ev.done;
     el.editMemo.value = ev.memo || "";
+    updateEditMemoLinkPreview();
     el.deleteEventModalBtn.classList.remove("hidden");
     closeSnapTimePopover();
     syncTimeFieldsVisibility();
@@ -5942,20 +5899,61 @@
     }).join("");
   }
 
-  function openApiSettingsModal(scrollSectionEl = null) {
-    renderAppVersionInfo();
-    updateSupabaseAuthUi();
-    renderPresetManager();
-    applyPrefsToUI();
-    loadAndRenderRoutines();
-    el.apiModal.classList.remove("hidden");
+  const SETTINGS_TABS = ["general", "routines", "presets", "account"];
+
+  function setActiveSettingsTab(tabKey = "general", scrollTargetEl = null) {
+    const activeTab = SETTINGS_TABS.includes(tabKey) ? tabKey : "general";
+    el.settingsTabBar?.querySelectorAll(".settings-tab-btn").forEach((btn) => {
+      const isSelected = btn.dataset.settingsTab === activeTab;
+      btn.classList.toggle("is-active", isSelected);
+      btn.setAttribute("aria-selected", String(isSelected));
+    });
+    el.settingsModalBody?.querySelectorAll(".settings-tab-panel").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.dataset.settingsPanel !== activeTab);
+    });
+
+    if (activeTab === "routines") {
+      loadAndRenderRoutines();
+    } else if (activeTab === "presets") {
+      renderPresetManager();
+    } else if (activeTab === "account") {
+      renderAppVersionInfo();
+      updateSupabaseAuthUi();
+    }
+
     requestAnimationFrame(() => {
-      if (scrollSectionEl && typeof scrollSectionEl.scrollIntoView === "function") {
-        scrollSectionEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (scrollTargetEl && typeof scrollTargetEl.scrollIntoView === "function") {
+        scrollTargetEl.scrollIntoView({ behavior: "smooth", block: "start" });
       } else if (el.settingsModalBody) {
         el.settingsModalBody.scrollTop = 0;
       }
     });
+  }
+
+  function openApiSettingsModal(tabOrSection = "general", scrollTargetEl = null) {
+    let tabKey = "general";
+    let scrollEl = scrollTargetEl;
+    if (typeof tabOrSection === "string" && SETTINGS_TABS.includes(tabOrSection)) {
+      tabKey = tabOrSection;
+    } else if (tabOrSection && typeof tabOrSection === "object" && "nodeType" in tabOrSection) {
+      if (tabOrSection === el.settingsRoutineSection) {
+        tabKey = "routines";
+      } else if (tabOrSection === el.settingsPresetSection) {
+        tabKey = "presets";
+      } else if (tabOrSection === el.settingsAccountSection) {
+        tabKey = "account";
+      } else {
+        tabKey = "general";
+        scrollEl = tabOrSection;
+      }
+    }
+
+    renderAppVersionInfo();
+    updateSupabaseAuthUi();
+    renderPresetManager();
+    applyPrefsToUI();
+    el.apiModal.classList.remove("hidden");
+    setActiveSettingsTab(tabKey, scrollEl);
   }
 
   /* -------------------- 이벤트 바인딩 -------------------- */
@@ -6100,7 +6098,13 @@
     });
 
     el.openRoutinesBtn?.addEventListener("click", () => {
-      openApiSettingsModal(el.settingsRoutineSection);
+      openApiSettingsModal("routines");
+    });
+
+    el.settingsTabBar?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-settings-tab]");
+      if (!btn) return;
+      setActiveSettingsTab(btn.dataset.settingsTab);
     });
 
     el.routineUntimedCheck?.addEventListener("change", (e) => {
@@ -6394,38 +6398,6 @@
       showToast("빠른 블록 프리셋을 기본값으로 복원했습니다.", "⚡");
     });
 
-    el.saveSettingsBtn?.addEventListener("click", () => {
-      if (el.snapSelect) prefs.snapMin = Number(el.snapSelect.value) || 15;
-      if (el.defaultDurationSelect) prefs.defaultDurationMin = Number(el.defaultDurationSelect.value) || 30;
-      if (el.earlyStartHourSelect) {
-        prefs.earlyStartHour = clamp(Number(el.earlyStartHourSelect.value), 0, 11);
-      }
-      if (el.earlyEndHourSelect) {
-        prefs.earlyEndHour = clamp(Number(el.earlyEndHourSelect.value), 1, 12);
-      }
-      if ((Number(prefs.earlyEndHour) || 7) <= (Number(prefs.earlyStartHour) || 0)) {
-        prefs.earlyEndHour = Math.min(12, (Number(prefs.earlyStartHour) || 0) + 1);
-      }
-      if (el.earlyCollapsedCheck) prefs.earlyCollapsed = el.earlyCollapsedCheck.checked;
-      if (el.cascadeCheck) prefs.cascadeMode = el.cascadeCheck.checked;
-      if (el.themeSelect) prefs.theme = el.themeSelect.value === "light" ? "light" : "dark";
-      if (el.dimCompletedCheck) prefs.dimCompleted = el.dimCompletedCheck.checked;
-      if (el.trackScheduleDoneCheck) prefs.trackScheduleDone = el.trackScheduleDoneCheck.checked;
-      if (el.browserNotifyCheck) {
-        const canNotify = typeof Notification !== "undefined" && Notification.permission === "granted";
-        prefs.browserNotify = Boolean(el.browserNotifyCheck.checked && canNotify);
-        el.browserNotifyCheck.checked = prefs.browserNotify;
-      }
-      el.settingsWidgetChecks?.querySelectorAll("input[data-widget]").forEach((cb) => {
-        if (!prefs.widgets) prefs.widgets = {};
-        prefs.widgets[cb.dataset.widget] = cb.checked;
-      });
-      PlannerAPI.savePrefs(prefs);
-      renderAll();
-      el.apiModal.classList.add("hidden");
-      showToast("설정이 저장되었습니다.", "✅");
-    });
-
     el.resetAllPrefsBtn?.addEventListener("click", () => {
       if (
         !window.confirm(
@@ -6649,30 +6621,6 @@
       showToast(`${icon} '${title}' 습관을 추가했습니다.`, icon);
     });
 
-    // 우측 유튜브 볼 리스트 (로컬 위젯)
-    el.addYoutubeForm.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const title = el.newYtTitle.value.trim();
-      if (!title) return;
-      const rawUrl = el.newYtUrl.value.trim();
-      const safeUrl = sanitizeHttpUrl(rawUrl);
-      if (rawUrl && !safeUrl) {
-        showToast("http:// 또는 https:// 링크만 등록할 수 있습니다.", "⚠️");
-        return;
-      }
-      widgetsState.youtubeList.unshift({
-        id: PlannerAPI.uid("yt"),
-        title,
-        url: safeUrl,
-        durationMin: Math.max(5, Number(el.newYtDuration.value) || 30),
-        done: false
-      });
-      PlannerAPI.saveWidgetsState(currentDate, widgetsState);
-      el.newYtTitle.value = "";
-      el.newYtUrl.value = "";
-      renderYoutubeList();
-    });
-
     el.dailyMemo.addEventListener("input", (e) => {
       widgetsState.memo = e.target.value;
       memoSavePendingDate = currentDate;
@@ -6692,8 +6640,10 @@
     setupWidgetOrder();
 
     el.widgetConfigBtn?.addEventListener("click", () => {
-      openApiSettingsModal(el.settingsDisplaySection);
+      openApiSettingsModal("general", el.settingsDisplaySection);
     });
+
+    el.editMemo?.addEventListener("input", updateEditMemoLinkPreview);
 
     document.addEventListener("click", (e) => {
       if (!e.target.closest(".event-block") && selectedEventId) {
@@ -6985,7 +6935,7 @@
     // 빠른 블록 프리셋 편집 & 통합 설정 모달 열기
     el.editPresetsBtn?.addEventListener("click", () => {
       resetPresetForm();
-      openApiSettingsModal(el.settingsPresetSection);
+      openApiSettingsModal("presets");
     });
 
     el.presetCancelEditBtn?.addEventListener("click", () => {
@@ -7035,8 +6985,8 @@
     });
 
     // 통합 설정 & 계정 모달
-    el.openSettingsBtn?.addEventListener("click", () => openApiSettingsModal());
-    el.openApiModalBtn?.addEventListener("click", () => openApiSettingsModal(el.settingsAccountSection));
+    el.openSettingsBtn?.addEventListener("click", () => openApiSettingsModal("general"));
+    el.openApiModalBtn?.addEventListener("click", () => openApiSettingsModal("account"));
 
     async function performSupabaseLogin() {
       const email = el.sbLoginEmail.value.trim();

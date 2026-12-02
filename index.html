@@ -24,7 +24,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
-  <link rel="stylesheet" href="./css/style.css?v=20261203-01" />
+  <link rel="stylesheet" href="./css/style.css?v=20261203-02" />
 </head>
 <body>
   <!-- 로그인 화면 (가계부와 동일 Supabase Auth) -->
@@ -382,7 +382,7 @@
             </div>
             <div class="summary-stats">
               <div class="stat-box">
-                <span class="stat-label">전체 할 일</span>
+                <span id="statTotalLabel" class="stat-label">완료 대상</span>
                 <strong id="statTotalCount">0개</strong>
               </div>
               <div class="stat-box">
@@ -390,7 +390,7 @@
                 <strong id="statDoneCount">0개</strong>
               </div>
               <div class="stat-box">
-                <span class="stat-label">남은 할 일</span>
+                <span id="statRemainingLabel" class="stat-label">남은 항목</span>
                 <strong id="statRemainingCount">0개</strong>
               </div>
             </div>
@@ -478,28 +478,6 @@
               </div>
             </form>
             <div id="habitList" class="habit-list"></div>
-          </section>
-
-          <section id="widget-youtube" class="widget-card">
-            <div class="widget-header">
-              <h3>📺 유튜브 볼 리스트</h3>
-              <span id="ytCountBadge" class="mini-count">0</span>
-            </div>
-            <p class="widget-hint">카드를 타임라인으로 드래그해 일정으로 추가하세요</p>
-            <form id="addYoutubeForm" class="yt-add-form">
-              <input id="newYtTitle" type="text" placeholder="영상 제목..." required />
-              <div class="yt-add-row">
-                <input id="newYtUrl" type="url" placeholder="https://youtube.com/... (선택)" />
-                <select id="newYtDuration" aria-label="영상 길이">
-                  <option value="15">15분</option>
-                  <option value="30" selected>30분</option>
-                  <option value="45">45분</option>
-                  <option value="60">60분</option>
-                </select>
-                <button type="submit" class="btn-add-sm">+</button>
-              </div>
-            </form>
-            <div id="youtubeList" class="yt-list"></div>
           </section>
 
           <section id="widget-memo" class="widget-card">
@@ -670,8 +648,11 @@
           <span>✅ 완료 처리</span>
         </label>
         <label class="field">
-          <span>메모</span>
-          <textarea id="editMemo" rows="3" placeholder="세부 메모..."></textarea>
+          <span class="memo-label-row">
+            <span>메모</span>
+            <a id="editMemoLinkPreview" class="memo-open-link hidden" target="_blank" rel="noopener noreferrer">🔗 링크 열기</a>
+          </span>
+          <textarea id="editMemo" rows="3" placeholder="세부 메모 또는 URL (링크를 넣으면 카드에 열기 버튼 표시)..."></textarea>
         </label>
         <div class="modal-footer">
           <button type="button" id="deleteEventModalBtn" class="btn-danger hidden">삭제</button>
@@ -692,7 +673,15 @@
         <button type="button" class="modal-close" data-close="apiModal" aria-label="설정 닫기">✕</button>
       </div>
 
+      <div id="settingsTabBar" class="settings-tab-bar" role="tablist" aria-label="플래너 설정 카테고리">
+        <button type="button" class="settings-tab-btn is-active" role="tab" aria-selected="true" data-settings-tab="general">⚙️ 일반</button>
+        <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="routines">🔁 루틴</button>
+        <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="presets">⚡ 프리셋</button>
+        <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="account">🔐 계정·정보</button>
+      </div>
+
       <div id="settingsModalBody" class="modal-body settings-sections">
+        <div class="settings-tab-panel" role="tabpanel" data-settings-panel="general">
         <!-- 1. 타임라인 & 일정 편집 -->
         <section class="settings-section" id="settingsTimelineSection">
           <div class="settings-section-head">
@@ -874,17 +863,15 @@
                 <span>💧 데일리 미니 습관</span>
               </label>
               <label class="settings-widget-chip">
-                <input type="checkbox" data-widget="youtube" checked />
-                <span>📺 유튜브 볼 리스트</span>
-              </label>
-              <label class="settings-widget-chip">
                 <input type="checkbox" data-widget="memo" checked />
                 <span>📝 퀵 스크래치패드</span>
               </label>
             </div>
           </div>
         </section>
+        </div>
 
+        <div class="settings-tab-panel hidden" role="tabpanel" data-settings-panel="routines">
         <!-- 3. 매일 · 요일별 반복 루틴 -->
         <section class="settings-section" id="settingsRoutineSection">
           <div class="settings-section-head">
@@ -948,7 +935,9 @@
             </div>
           </form>
         </section>
+        </div>
 
+        <div class="settings-tab-panel hidden" role="tabpanel" data-settings-panel="presets">
         <!-- 4. 빠른 블록 프리셋 관리 -->
         <section class="settings-section" id="settingsPresetSection">
           <div class="settings-section-head">
@@ -986,8 +975,10 @@
             <button type="button" id="presetCancelEditBtn" class="btn-secondary hidden">취소</button>
           </form>
         </section>
+        </div>
 
-        <!-- 4. 가계부 계정 & 초기화 -->
+        <div class="settings-tab-panel hidden" role="tabpanel" data-settings-panel="account">
+        <!-- 5. 가계부 계정 & 초기화 -->
         <section class="settings-section" id="settingsAccountSection">
           <div class="settings-section-head">
             <h4>🔐 가계부 계정 &amp; 초기화</h4>
@@ -1032,11 +1023,11 @@
           </div>
         </section>
 
-        <!-- 5. 앱 정보 & 업데이트 내역 -->
+        <!-- 6. 앱 정보 & 업데이트 내역 -->
         <section class="settings-section" id="settingsVersionSection">
           <div class="settings-section-head">
             <h4>ℹ️ 앱 정보 &amp; 업데이트 내역</h4>
-            <span id="appVersionBadge" class="version-badge">v1.0.1</span>
+            <span id="appVersionBadge" class="version-badge">v1.1.0</span>
           </div>
 
           <details id="changelogDetails" class="version-changelog-details">
@@ -1044,16 +1035,16 @@
             <div id="appChangelogList" class="version-changelog-list"></div>
           </details>
         </section>
+        </div>
       </div>
 
       <div class="modal-footer settings-modal-footer">
         <div class="settings-footer-meta">
-          <span id="settingsFooterVersion" class="settings-footer-version">v1.0.1</span>
-          <span class="api-note">변경 시 즉시 미리보기로 반영되며, 저장 버튼으로 확정할 수 있습니다.</span>
+          <span id="settingsFooterVersion" class="settings-footer-version">v1.1.0</span>
+          <span class="api-note">모든 설정은 변경 즉시 자동 저장됩니다.</span>
         </div>
         <div class="footer-right">
-          <button type="button" class="btn-secondary" data-close="apiModal">닫기</button>
-          <button type="button" id="saveSettingsBtn" class="btn-primary">저장</button>
+          <button type="button" class="btn-primary" data-close="apiModal">닫기</button>
         </div>
       </div>
     </div>
@@ -1079,8 +1070,8 @@
   <!-- 토스트 알림 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="./js/api.js?v=20261203-01"></script>
-  <script src="./js/app.js?v=20261203-01"></script>
+  <script src="./js/api.js?v=20261203-02"></script>
+  <script src="./js/app.js?v=20261203-02"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

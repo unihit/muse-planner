@@ -54,14 +54,13 @@
     showBacklogList: true,
     backlogCollapsed: false,
     reminderCollapsed: false,
-    widgetOrder: ["summary", "pomodoro", "mit", "dday", "habits", "youtube", "memo"],
+    widgetOrder: ["summary", "pomodoro", "mit", "dday", "habits", "memo"],
     widgets: {
       summary: true,
       pomodoro: true,
       mit: true,
       dday: true,
       habits: true,
-      youtube: true,
       memo: true
     },
     ddays: [],
@@ -275,6 +274,13 @@
       earlyEndHour = Math.min(12, earlyStartHour + 1);
     }
     const updatedAt = Number(parsed._updatedAt);
+    const normalizedWidgets = {};
+    for (const key of Object.keys(DEFAULT_PREFS.widgets)) {
+      normalizedWidgets[key] =
+        parsed.widgets && typeof parsed.widgets[key] === "boolean"
+          ? parsed.widgets[key]
+          : DEFAULT_PREFS.widgets[key];
+    }
     return {
       theme: parsed.theme === "light" ? "light" : "dark",
       snapMin: [5, 10, 15, 30].includes(snapNum) ? snapNum : DEFAULT_PREFS.snapMin,
@@ -298,7 +304,7 @@
         ...(Array.isArray(parsed.widgetOrder) ? parsed.widgetOrder.filter((key) => DEFAULT_PREFS.widgetOrder.includes(key)) : []),
         ...DEFAULT_PREFS.widgetOrder
       ])],
-      widgets: { ...DEFAULT_PREFS.widgets, ...(parsed.widgets || {}) },
+      widgets: normalizedWidgets,
       ddays: Array.isArray(parsed.ddays)
         ? parsed.ddays
             .filter((d) => d && d.title && /^\d{4}-\d{2}-\d{2}$/.test(String(d.date || "")))
@@ -438,6 +444,48 @@
   function skipMemo(memo, reason = "") {
     const note = String(reason).replace(/[\r\n]+/g, " ").trim();
     return `[건너뜀]${note ? ` ${note}` : ""}\n${clearSkipMemo(memo)}`;
+  }
+
+  function extractFirstUrl(text) {
+    const match = String(text || "").match(/https?:\/\/[^\s<>"'`]+/i);
+    if (!match) return null;
+    const cleaned = match[0].replace(/[),.;:!?\]}>]+$/, "");
+    try {
+      const parsed = new URL(cleaned);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isCompletionEligible(item, prefsObj = getPrefs()) {
+    return Boolean(
+      item &&
+        (item.type === "task" ||
+          (item.type === "schedule" && prefsObj?.trackScheduleDone !== false))
+    );
+  }
+
+  function computeCompletionStats(rows = [], prefsObj = getPrefs()) {
+    const list = Array.isArray(rows) ? rows : [];
+    const activeRows = list.filter((item) => !isScheduleSkipped(item));
+    const eligibleRows = list.filter((item) => isCompletionEligible(item, prefsObj));
+    const skippedCount = eligibleRows.filter((item) => isScheduleSkipped(item)).length;
+    const targets = activeRows.filter((item) => isCompletionEligible(item, prefsObj));
+    const doneRows = targets.filter((item) => Boolean(item.done));
+    const durationMin = (item) =>
+      item && item.start_at && item.end_at
+        ? Math.max(0, (Date.parse(item.end_at) - Date.parse(item.start_at)) / 60000) || 0
+        : 0;
+    return {
+      total: targets.length,
+      done: doneRows.length,
+      remaining: targets.length - doneRows.length,
+      skipped: skippedCount,
+      rate: targets.length ? Math.round((doneRows.length / targets.length) * 100) : null,
+      planned: activeRows.reduce((sum, item) => sum + durationMin(item), 0),
+      completed: doneRows.reduce((sum, item) => sum + durationMin(item), 0)
+    };
   }
 
   function normalizeScheduleRecord(raw, fallbackDate) {
@@ -647,7 +695,6 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         return {
-          youtubeList: Array.isArray(parsed.youtubeList) ? parsed.youtubeList : [],
           memo: typeof parsed.memo === "string" ? parsed.memo : "",
           mitList: normalizeMitList(parsed.mitList),
           habitCounts: normalizeHabitCounts(parsed.habitCounts),
@@ -658,19 +705,6 @@
       // fallback
     }
     return {
-      youtubeList:
-        dateStr === todayKst()
-          ? [
-              {
-                id: uid("yt"),
-                title: "홈트 스트레칭 루틴 참고 영상",
-                url: "https://www.youtube.com",
-                durationMin: 20,
-                done: false,
-                addedBy: "직접 추가"
-              }
-            ]
-          : [],
       memo: "",
       mitList: normalizeMitList([]),
       habitCounts: {},
@@ -682,7 +716,6 @@
     safeSetItem(
       WIDGETS_STORAGE_PREFIX + dateStr,
       JSON.stringify({
-        youtubeList: state?.youtubeList || [],
         memo: state?.memo || "",
         mitList: normalizeMitList(state?.mitList),
         habitCounts: normalizeHabitCounts(state?.habitCounts),
@@ -1892,6 +1925,9 @@
     isScheduleSkipped,
     clearSkipMemo,
     skipMemo,
+    extractFirstUrl,
+    isCompletionEligible,
+    computeCompletionStats,
     sortSchedules,
     getCachedSchedules,
     setCachedSchedules,
