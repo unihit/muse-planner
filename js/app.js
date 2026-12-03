@@ -72,16 +72,7 @@
   let ddays = [];
   let carryOverCount = 0;
   let carryOverCheckToken = 0;
-  let widgetsState = {
-    memo: "",
-    mitList: [
-      { slot: 1, text: "", done: false, scheduleId: null },
-      { slot: 2, text: "", done: false, scheduleId: null },
-      { slot: 3, text: "", done: false, scheduleId: null }
-    ],
-    habitCounts: {},
-    pomodoroStats: { sessions: 0, totalMinutes: 0 }
-  };
+  let widgetsState = PlannerAPI.createEmptyWidgetsState();
   const pomoState = {
     mode: "focus",
     durationSec: 25 * 60,
@@ -116,6 +107,11 @@
   let isNetworkOnline = typeof navigator !== "undefined" ? navigator.onLine !== false : true;
   let loadRequestToken = 0;
   let backlogLoadToken = 0;
+  let dailyWidgetLoadToken = 0;
+  let dailyWidgetMutationAt = 0;
+  const recentLocalDailyStateSaves = new Map();
+  let hasCompletedInitialLoad = false;
+  let pendingExpiredPomoCompletion = null;
   let undoStack = [];
   let isUndoing = false;
   let realtimeClient = null;
@@ -1139,6 +1135,158 @@
     }
   }
 
+  function isSupabaseSignedIn() {
+    return PlannerAPI.getSettings().mode === "supabase" && Boolean(supabaseSession);
+  }
+
+  function updateMemoSavedHint(status = "idle", timeLabel = "") {
+    if (!el.memoSavedHint) return;
+    const cloud = isSupabaseSignedIn();
+    el.memoSavedHint.title = cloud
+      ? "로그인 상태에서 퀵 스크래치패드·핵심 Top 3·습관·뽀모도로 기록이 Muse API(/v1/daily-state)와 실시간 동기화됩니다."
+      : "로컬 모드에서는 이 브라우저에 자동 저장됩니다. 로그인하면 Muse API(/v1/daily-state)와 실시간 동기화됩니다.";
+
+    if (cloud) {
+      if (status === "saving") {
+        el.memoSavedHint.textContent = "동기화 중...";
+      } else if (status === "saved") {
+        el.memoSavedHint.textContent = `Muse 동기화 (${timeLabel || minToTimeStr(getNowKstMinutes())})`;
+      } else if (status === "error") {
+        el.memoSavedHint.textContent = "임시 저장 (동기화 재시도)";
+      } else {
+        el.memoSavedHint.textContent = "Muse 동기화";
+      }
+      return;
+    }
+
+    if (status === "saved") {
+      el.memoSavedHint.textContent = `로컬 저장 (${timeLabel || minToTimeStr(getNowKstMinutes())})`;
+    } else {
+      el.memoSavedHint.textContent = "로컬 자동 저장";
+    }
+  }
+
+  function getDailyWidgetSignature(stateObj) {
+    const n = PlannerAPI.normalizeWidgetsState(stateObj);
+    return JSON.stringify({
+      memo: n.memo,
+      mitList: n.mitList,
+      habitCounts: n.habitCounts,
+      pomodoroStats: n.pomodoroStats
+    });
+  }
+
+  function recordLocalDailyStateMutation(dateStr) {
+    const now = Date.now();
+    dailyWidgetMutationAt = now;
+    if (dateStr) {
+      recentLocalDailyStateSaves.set(dateStr, now);
+      if (recentLocalDailyStateSaves.size > 30) {
+        for (const [key, ts] of recentLocalDailyStateSaves.entries()) {
+          if (now - ts > 15000) recentLocalDailyStateSaves.delete(key);
+        }
+      }
+    }
+  }
+
+  function isRecentLocalDailyStateMutation(dateStr, windowMs = 4000) {
+    if (!dateStr) return false;
+    const ts = recentLocalDailyStateSaves.get(dateStr);
+    if (!ts) return false;
+    if (Date.now() - ts <= windowMs) return true;
+    recentLocalDailyStateSaves.delete(dateStr);
+    return false;
+  }
+
+  function renderDailyWidgetsOnly() {
+    renderPomodoroWidget();
+    renderMitWidget();
+    renderHabitsWidget();
+    if (el.dailyMemo && document.activeElement !== el.dailyMemo) {
+      el.dailyMemo.value = widgetsState.memo || "";
+    }
+  }
+
+  function applyIncomingDailyWidgetState(dateStr, incomingRaw, options = {}) {
+    if (dateStr !== currentDate) return false;
+    const incoming = PlannerAPI.normalizeWidgetsState(incomingRaw);
+    if (widgetsState.updated_at && incoming.updated_at) {
+      const inTs = Date.parse(incoming.updated_at);
+      const curTs = Date.parse(widgetsState.updated_at);
+      if (!Number.isNaN(inTs) && !Number.isNaN(curTs) && inTs < curTs) {
+        return false;
+      }
+    }
+
+    const nextState = { ...incoming };
+    if ((document.activeElement === el.dailyMemo || memoSavePendingDate === dateStr) && el.dailyMemo) {
+      nextState.memo = widgetsState.memo;
+    }
+    const activeEl = document.activeElement;
+    if (activeEl && el.mitSlotList?.contains(activeEl) && activeEl.classList?.contains("mit-input")) {
+      nextState.mitList = widgetsState.mitList;
+    }
+
+    if (getDailyWidgetSignature(nextState) === getDailyWidgetSignature(widgetsState)) {
+      if (incoming.updated_at) {
+        widgetsState.updated_at = incoming.updated_at;
+      }
+      return false;
+    }
+
+    widgetsState = nextState;
+    renderDailyWidgetsOnly();
+    if (options.showToast && (options.fromBroadcast || !isRecentLocalDailyStateMutation(dateStr))) {
+      showToast("오늘 위젯·메모가 실시간 반영되었습니다.", "⚡");
+      updateMemoSavedHint("saved");
+    }
+    return true;
+  }
+
+  async function loadDailyWidgetsQuietly(dateStr = currentDate, options = {}) {
+    if (PlannerAPI.getSettings().mode === "supabase" && !supabaseSession) return false;
+    const token = ++dailyWidgetLoadToken;
+    const mutAtStart = dailyWidgetMutationAt;
+    try {
+      const fresh = await PlannerAPI.loadDailyWidgetState(dateStr);
+      if (token !== dailyWidgetLoadToken || dateStr !== currentDate) return false;
+      if (mutAtStart !== dailyWidgetMutationAt) return false;
+      return applyIncomingDailyWidgetState(dateStr, fresh, {
+        showToast: Boolean(options.showExternalToast),
+        fromBroadcast: Boolean(options.fromBroadcast)
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  async function persistDailyWidgetsState(dateStr, stateObj, options = {}) {
+    const targetDate = dateStr || currentDate;
+    const snapshot = PlannerAPI.normalizeWidgetsState(stateObj);
+    recordLocalDailyStateMutation(targetDate);
+    if (options.isMemo && targetDate === currentDate) {
+      updateMemoSavedHint(isSupabaseSignedIn() ? "saving" : "saved");
+    }
+    try {
+      const saved = await PlannerAPI.saveDailyWidgetState(targetDate, snapshot);
+      if (targetDate === currentDate && saved?.updated_at) {
+        widgetsState.updated_at = saved.updated_at;
+      }
+      if (options.isMemo && targetDate === currentDate) {
+        updateMemoSavedHint("saved");
+      }
+      return saved;
+    } catch (err) {
+      if (options.isMemo && targetDate === currentDate) {
+        updateMemoSavedHint("error");
+      }
+      if (!options.silent) {
+        showToast(`위젯 상태 저장 실패: ${err.message}`, "⚠️");
+      }
+      return null;
+    }
+  }
+
   function flushMemoSave() {
     if (memoSaveTimer) {
       clearTimeout(memoSaveTimer);
@@ -1147,7 +1295,8 @@
     if (memoSavePendingDate) {
       const saveDate = memoSavePendingDate;
       memoSavePendingDate = null;
-      PlannerAPI.saveWidgetsState(saveDate, widgetsState);
+      const snapshot = PlannerAPI.normalizeWidgetsState(widgetsState);
+      persistDailyWidgetsState(saveDate, snapshot, { isMemo: true, silent: true });
     }
   }
 
@@ -1167,9 +1316,19 @@
     selectedEventId = null;
     updateApiBadge();
 
-    widgetsState = PlannerAPI.loadWidgetsState(dateStr);
-
     const settings = PlannerAPI.getSettings();
+    if (settings.mode === "supabase") {
+      const cachedDaily = PlannerAPI.getCachedDailyWidgetState(dateStr);
+      widgetsState =
+        cachedDaily ||
+        (dateStr === PlannerAPI.todayKst() && !PlannerAPI.isDailyStateMigrated(dateStr)
+          ? PlannerAPI.loadWidgetsState(dateStr)
+          : PlannerAPI.createEmptyWidgetsState());
+    } else {
+      widgetsState = PlannerAPI.loadWidgetsState(dateStr);
+    }
+    updateMemoSavedHint("idle");
+
     const cached = settings.mode === "supabase" ? PlannerAPI.getCachedSchedules(dateStr) : null;
     if (cached) {
       schedules = cached;
@@ -1183,6 +1342,8 @@
     }
 
     loadBacklogQuietly();
+    const dailyWidgetsTask =
+      settings.mode === "supabase" && supabaseSession ? loadDailyWidgetsQuietly(dateStr) : Promise.resolve(false);
     const mutAtStart = lastUserMutationAt;
 
     try {
@@ -1190,6 +1351,7 @@
       if (reqToken !== loadRequestToken || dateStr !== currentDate) return false;
       if (mutAtStart !== lastUserMutationAt || isUserEditingOrDragging()) {
         syncIfChanged(false, { force: true });
+        await dailyWidgetsTask;
         return true;
       }
       schedules = fresh;
@@ -1199,8 +1361,10 @@
       if (!cached && scrollOptimal) {
         scrollToOptimalPosition();
       }
+      await dailyWidgetsTask;
       return true;
     } catch (err) {
+      await dailyWidgetsTask;
       if (reqToken !== loadRequestToken || dateStr !== currentDate) return false;
       if (cached) {
         showToast(`캐시된 일정 표시 중 (${err.message})`, "📡");
@@ -1681,6 +1845,7 @@
           wasRealtimeConnectedOnce = true;
           if (shouldCatchUp) {
             syncIfChanged(true, { force: true });
+            loadDailyWidgetsQuietly(currentDate);
           }
         } else if (wasRealtimeConnectedOnce) {
           hasDisconnectedRealtime = true;
@@ -1741,6 +1906,40 @@
             loadDdaysQuietly();
           }
         )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "planner_daily_state" },
+          (payload) => {
+            if (myGen !== realtimeConnGen) return;
+            const eventType = String(payload?.eventType || "").toUpperCase();
+            const nextRow = payload?.new && Object.keys(payload.new).length ? payload.new : null;
+            const oldRow = payload?.old && Object.keys(payload.old).length ? payload.old : null;
+            const changedDate = nextRow?.date || oldRow?.date || null;
+            if (!changedDate) return;
+
+            if (eventType === "DELETE") {
+              PlannerAPI.clearCachedDailyWidgetState(changedDate);
+              if (changedDate === currentDate) {
+                applyIncomingDailyWidgetState(changedDate, PlannerAPI.createEmptyWidgetsState(), {
+                  showToast: true,
+                  fromBroadcast: false
+                });
+              }
+              return;
+            }
+
+            if (nextRow) {
+              const normalized = PlannerAPI.normalizeWidgetsState(nextRow);
+              PlannerAPI.setCachedDailyWidgetState(changedDate, normalized);
+              if (changedDate === currentDate) {
+                applyIncomingDailyWidgetState(changedDate, normalized, {
+                  showToast: true,
+                  fromBroadcast: false
+                });
+              }
+            }
+          }
+        )
         .subscribe((status) => updateConnectionStatus("db", status));
 
       realtimeBroadcastChannel = sb
@@ -1781,6 +1980,21 @@
         .on("broadcast", { event: "ddays_changed" }, () => {
           if (myGen !== realtimeConnGen) return;
           loadDdaysQuietly();
+        })
+        .on("broadcast", { event: "daily_state_changed" }, (rawMsg) => {
+          if (myGen !== realtimeConnGen) return;
+          const payload =
+            rawMsg?.payload && typeof rawMsg.payload === "object" ? rawMsg.payload : rawMsg || {};
+          const changedDate = typeof payload.date === "string" ? payload.date.trim() : "";
+          if (!changedDate) {
+            loadDailyWidgetsQuietly(currentDate, { showExternalToast: true, fromBroadcast: true });
+            return;
+          }
+          if (changedDate !== currentDate) {
+            PlannerAPI.clearCachedDailyWidgetState(changedDate);
+            return;
+          }
+          loadDailyWidgetsQuietly(changedDate, { showExternalToast: true, fromBroadcast: true });
         })
         .subscribe((status) => updateConnectionStatus("broadcast", status));
     } catch {
@@ -4564,7 +4778,7 @@
       const foundTarget = pomoState.targetScheduleId ? findItemById(pomoState.targetScheduleId) : null;
       if (foundTarget) {
         pomoState.targetScheduleTitle = foundTarget.title || pomoState.targetScheduleTitle || "";
-      } else if (pomoState.targetScheduleId && !pomoState.isRunning) {
+      } else if (pomoState.targetScheduleId && !pomoState.isRunning && hasCompletedInitialLoad) {
         pomoState.targetScheduleId = "";
         pomoState.targetScheduleTitle = "";
       }
@@ -4654,7 +4868,50 @@
     }
   }
 
-  function handlePomodoroComplete() {
+  function persistPomodoroRuntime() {
+    const pausedRemainingSec =
+      !pomoState.isRunning &&
+      pomoState.remainingSec > 0 &&
+      pomoState.remainingSec < pomoState.durationSec
+        ? pomoState.remainingSec
+        : null;
+    PlannerAPI.savePomodoroRuntime({
+      mode: pomoState.mode,
+      durationSec: pomoState.durationSec,
+      endAtMs: pomoState.isRunning ? pomoState.endAtMs : null,
+      targetScheduleId: pomoState.targetScheduleId || "",
+      pausedRemainingSec,
+      targetScheduleTitle: pomoState.targetScheduleTitle || "",
+      targetManualEmpty: Boolean(pomoState.targetManualEmpty)
+    });
+  }
+
+  async function recordCompletedPomodoroSession(completedMin, targetDate = PlannerAPI.todayKst()) {
+    if (targetDate === currentDate) {
+      if (!widgetsState.pomodoroStats) widgetsState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
+      widgetsState.pomodoroStats.sessions += 1;
+      widgetsState.pomodoroStats.totalMinutes += completedMin;
+      const count = widgetsState.pomodoroStats.sessions;
+      renderPomodoroWidget();
+      await persistDailyWidgetsState(currentDate, widgetsState, { silent: true });
+      return count;
+    }
+    let targetState;
+    try {
+      targetState = await PlannerAPI.loadDailyWidgetState(targetDate);
+    } catch {
+      targetState =
+        PlannerAPI.getCachedDailyWidgetState(targetDate) || PlannerAPI.loadWidgetsState(targetDate);
+    }
+    if (!targetState.pomodoroStats) targetState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
+    targetState.pomodoroStats.sessions += 1;
+    targetState.pomodoroStats.totalMinutes += completedMin;
+    const count = targetState.pomodoroStats.sessions;
+    await persistDailyWidgetsState(targetDate, targetState, { silent: true });
+    return count;
+  }
+
+  async function handlePomodoroComplete(options = {}) {
     if (pomoState.timerId) {
       clearInterval(pomoState.timerId);
       pomoState.timerId = null;
@@ -4662,6 +4919,7 @@
     pomoState.isRunning = false;
     pomoState.endAtMs = null;
     pomoState.remainingSec = 0;
+    PlannerAPI.clearPomodoroRuntime();
 
     const completedMin = Math.max(1, Math.round(pomoState.durationSec / 60));
     const wasBreak = pomoState.mode === "break";
@@ -4669,21 +4927,8 @@
 
     let todaySessionsCount = widgetsState.pomodoroStats?.sessions || 0;
     if (!wasBreak) {
-      const todayKey = PlannerAPI.todayKst();
-      if (todayKey === currentDate) {
-        if (!widgetsState.pomodoroStats) widgetsState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
-        widgetsState.pomodoroStats.sessions += 1;
-        widgetsState.pomodoroStats.totalMinutes += completedMin;
-        todaySessionsCount = widgetsState.pomodoroStats.sessions;
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
-      } else {
-        const todayWidgetState = PlannerAPI.loadWidgetsState(todayKey);
-        if (!todayWidgetState.pomodoroStats) todayWidgetState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
-        todayWidgetState.pomodoroStats.sessions += 1;
-        todayWidgetState.pomodoroStats.totalMinutes += completedMin;
-        todaySessionsCount = todayWidgetState.pomodoroStats.sessions;
-        PlannerAPI.saveWidgetsState(todayKey, todayWidgetState);
-      }
+      const targetDate = options.targetDate || PlannerAPI.todayKst();
+      todaySessionsCount = await recordCompletedPomodoroSession(completedMin, targetDate);
     }
 
     playPomodoroChime();
@@ -4735,6 +4980,10 @@
     if (!pomoState.isRunning || !pomoState.endAtMs) return;
     const remain = Math.max(0, Math.ceil((pomoState.endAtMs - Date.now()) / 1000));
     if (remain <= 0) {
+      if (!hasCompletedInitialLoad) {
+        pomoState.remainingSec = 0;
+        return;
+      }
       handlePomodoroComplete();
       return;
     }
@@ -4753,6 +5002,7 @@
     pomoState.endAtMs = Date.now() + pomoState.remainingSec * 1000;
     if (pomoState.timerId) clearInterval(pomoState.timerId);
     pomoState.timerId = setInterval(tickPomodoro, 500);
+    persistPomodoroRuntime();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -4768,6 +5018,7 @@
       clearInterval(pomoState.timerId);
       pomoState.timerId = null;
     }
+    persistPomodoroRuntime();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -4783,6 +5034,7 @@
     const sec = clamp(Number(minutes) || 25, 1, 120) * 60;
     pomoState.durationSec = sec;
     pomoState.remainingSec = sec;
+    persistPomodoroRuntime();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -4795,6 +5047,7 @@
     if (pomoState.isRunning && pomoState.endAtMs) {
       pomoState.endAtMs = Math.min(Date.now() + maxSec * 1000, pomoState.endAtMs + addSec * 1000);
     }
+    persistPomodoroRuntime();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -4807,8 +5060,74 @@
     pomoState.isRunning = false;
     pomoState.endAtMs = null;
     pomoState.remainingSec = pomoState.durationSec;
+    PlannerAPI.clearPomodoroRuntime();
     renderPomodoroWidget();
     renderNowState();
+  }
+
+  function restorePomodoroRuntime() {
+    const saved = PlannerAPI.loadPomodoroRuntime();
+    if (!saved) return;
+
+    pomoState.mode = saved.mode === "break" ? "break" : "focus";
+    pomoState.durationSec = saved.durationSec;
+    pomoState.targetScheduleId = saved.targetScheduleId || "";
+    pomoState.targetScheduleTitle = saved.targetScheduleTitle || "";
+    pomoState.targetManualEmpty = Boolean(saved.targetManualEmpty);
+
+    if (saved.endAtMs !== null) {
+      const remain = Math.ceil((saved.endAtMs - Date.now()) / 1000);
+      if (remain > 0) {
+        pomoState.isRunning = true;
+        pomoState.endAtMs = saved.endAtMs;
+        pomoState.remainingSec = Math.min(pomoState.durationSec, remain);
+        if (pomoState.timerId) clearInterval(pomoState.timerId);
+        pomoState.timerId = setInterval(tickPomodoro, 500);
+      } else {
+        const elapsedSinceEndMs = Date.now() - saved.endAtMs;
+        if (elapsedSinceEndMs <= 24 * 60 * 60 * 1000) {
+          pomoState.isRunning = false;
+          pomoState.endAtMs = null;
+          pomoState.remainingSec = 0;
+          pendingExpiredPomoCompletion = {
+            completedDate: PlannerAPI.getKstDateFromMs(saved.endAtMs) || PlannerAPI.todayKst()
+          };
+        } else {
+          PlannerAPI.clearPomodoroRuntime();
+          pomoState.isRunning = false;
+          pomoState.endAtMs = null;
+          pomoState.remainingSec = pomoState.durationSec;
+        }
+      }
+    } else if (saved.pausedRemainingSec !== null) {
+      pomoState.isRunning = false;
+      pomoState.endAtMs = null;
+      pomoState.remainingSec = saved.pausedRemainingSec;
+    } else {
+      pomoState.isRunning = false;
+      pomoState.endAtMs = null;
+      pomoState.remainingSec = pomoState.durationSec;
+    }
+
+    renderPomodoroWidget();
+    renderNowState();
+  }
+
+  function finalizeRestoredPomodoro() {
+    hasCompletedInitialLoad = true;
+    if (pendingExpiredPomoCompletion) {
+      const info = pendingExpiredPomoCompletion;
+      pendingExpiredPomoCompletion = null;
+      handlePomodoroComplete({ targetDate: info.completedDate });
+      return;
+    }
+    if (pomoState.isRunning) {
+      tickPomodoro();
+      renderPomodoroWidget();
+      renderNowState();
+    } else {
+      renderPomodoroWidget();
+    }
   }
 
   function renderMitQuickPickTray() {
@@ -4843,7 +5162,7 @@
         emptySlot.text = item.title;
         emptySlot.done = false;
         emptySlot.scheduleId = item.id;
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+        persistDailyWidgetsState(currentDate, widgetsState);
         if (!list.some((s) => !s.text.trim())) {
           mitQuickPickOpen = false;
         }
@@ -4882,7 +5201,7 @@
     });
 
     if (syncedDirty) {
-      PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+      persistDailyWidgetsState(currentDate, widgetsState, { silent: true });
     }
 
     if (el.mitProgressBadge) {
@@ -4916,7 +5235,7 @@
       checkEl.addEventListener("change", async (e) => {
         const nextDone = e.target.checked;
         slot.done = nextDone;
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+        persistDailyWidgetsState(currentDate, widgetsState);
         if (linked && isItemCheckable(linked)) {
           await toggleScheduleDone(linked.id, nextDone);
         } else {
@@ -4940,7 +5259,7 @@
         } else if (linked && linked.title !== nextVal) {
           slot.scheduleId = null;
         }
-        PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+        persistDailyWidgetsState(currentDate, widgetsState);
         renderMitWidget(true);
       });
 
@@ -4956,7 +5275,7 @@
           slot.text = "";
           slot.done = false;
           slot.scheduleId = null;
-          PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+          persistDailyWidgetsState(currentDate, widgetsState);
           renderMitWidget(true);
         });
       }
@@ -5073,7 +5392,7 @@
     const cur = Math.max(0, Number(widgetsState.habitCounts[habitId]) || 0);
     const next = clamp(cur + delta, 0, 999);
     widgetsState.habitCounts[habitId] = next;
-    PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+    persistDailyWidgetsState(currentDate, widgetsState);
     renderHabitsWidget();
   }
 
@@ -6551,6 +6870,7 @@
       pomoState.targetScheduleId = val;
       pomoState.targetScheduleTitle = val ? findItemById(val)?.title || "" : "";
       pomoState.targetManualEmpty = !val;
+      persistPomodoroRuntime();
     });
     el.pomoPresetRow?.querySelectorAll(".pomo-preset-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -6627,8 +6947,8 @@
       clearTimeout(memoSaveTimer);
       memoSaveTimer = setTimeout(() => {
         flushMemoSave();
-      }, 300);
-      el.memoSavedHint.textContent = `로컬 저장 (${minToTimeStr(getNowKstMinutes())})`;
+      }, 400);
+      updateMemoSavedHint(isSupabaseSignedIn() ? "saving" : "saved");
     });
     el.dailyMemo.addEventListener("blur", () => {
       flushMemoSave();
@@ -7010,6 +7330,7 @@
           syncTasks.push(loadDdaysQuietly(), syncCloudPrefs());
         }
         await Promise.all(syncTasks);
+        if (!hasCompletedInitialLoad) finalizeRestoredPomodoro();
         const expectedKey = `supabase|${supabaseSession?.user?.id || ""}`;
         if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
           await setupRealtimeSync(true);
@@ -7039,6 +7360,8 @@
       schedules = [];
       backlogItems = [];
       ddays = [];
+      widgetsState = PlannerAPI.createEmptyWidgetsState();
+      updateMemoSavedHint("idle");
       undoStack = [];
       selectedEventId = null;
       pendingRealtimeEvents = [];
@@ -7068,6 +7391,7 @@
           syncTasks.push(loadDdaysQuietly(), syncCloudPrefs());
         }
         await Promise.all(syncTasks);
+        if (!hasCompletedInitialLoad) finalizeRestoredPomodoro();
         const expectedKey = `supabase|${supabaseSession?.user?.id || ""}`;
         if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
           await setupRealtimeSync(true);
@@ -7089,6 +7413,7 @@
       updateSupabaseAuthUi();
       updateApiBadge();
       await Promise.all([loadDay(currentDate), loadDdaysQuietly()]);
+      if (!hasCompletedInitialLoad) finalizeRestoredPomodoro();
       showToast("로컬 모드로 시작했습니다.", "🧪");
     });
 
@@ -7189,6 +7514,7 @@
   /* -------------------- 부트스트랩 -------------------- */
 
   bindControls();
+  restorePomodoroRuntime();
 
   async function syncCloudPrefs() {
     try {
@@ -7220,6 +7546,7 @@
             setupRealtimeSync(prevUserId !== nextUserId);
             syncCloudPrefs();
             loadDdaysQuietly();
+            loadDailyWidgetsQuietly(currentDate);
           }
         } else {
           disconnectRealtime();
@@ -7247,8 +7574,10 @@
     lastMinuteSweepMin = getNowKstMinutes();
     if (settings.mode === "local") {
       await Promise.all([loadDay(currentDate), loadDdaysQuietly()]);
+      finalizeRestoredPomodoro();
     } else if (supabaseSession) {
       await Promise.all([loadDay(currentDate), syncCloudPrefs(), loadDdaysQuietly()]);
+      finalizeRestoredPomodoro();
     } else {
       updateApiBadge();
     }
@@ -7260,6 +7589,7 @@
     updateApiBadge();
     setupRealtimeSync(true);
     syncIfChanged(true, { force: true });
+    loadDailyWidgetsQuietly(currentDate);
   });
 
   window.addEventListener("offline", () => {
@@ -7282,6 +7612,7 @@
         syncIfChanged(true, { force: true });
         syncCloudPrefs();
         loadDdaysQuietly();
+        loadDailyWidgetsQuietly(currentDate);
         setupRealtimeSync();
       }
       checkBrowserNotifications();

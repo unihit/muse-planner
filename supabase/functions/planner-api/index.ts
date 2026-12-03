@@ -21,7 +21,9 @@ const SCHEDULE_SELECT =
 const REALTIME_CHANNEL = 'muse-schedules'
 const REALTIME_EVENT = 'schedules_changed'
 const REALTIME_DDAY_EVENT = 'ddays_changed'
+const REALTIME_DAILY_STATE_EVENT = 'daily_state_changed'
 const DDAY_SELECT = 'id, title, target_date, icon, memo, created_at, updated_at'
+const DAILY_STATE_SELECT = 'date, mit, habit_counts, pomodoro, memo, created_at, updated_at'
 
 const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
@@ -205,6 +207,18 @@ function notifyDdayChange(
   )
 }
 
+function notifyDailyStateChange(
+  action: 'upsert' | 'update',
+  date: string,
+) {
+  return scheduleWaitUntil(
+    broadcastRealtimeEvent(REALTIME_DAILY_STATE_EVENT, {
+      action,
+      date,
+    }),
+  )
+}
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -255,7 +269,7 @@ function requireApiKey(req: Request) {
   }
 }
 
-function dbError(error: { code?: string; message?: string }) {
+function dbError(error: { code?: string; message?: string }, schemaFile = 'backend/schedules.sql') {
   if (error.code === '23505') {
     return new ApiError(409, 'CONFLICT', '이미 같은 ID의 데이터가 있습니다.')
   }
@@ -263,10 +277,11 @@ function dbError(error: { code?: string; message?: string }) {
     return new ApiError(400, 'VALIDATION_ERROR', '허용되지 않는 값이 있습니다.')
   }
   if (error.code === '42703' || error.code === '42P01') {
+    const tableLabel = schemaFile === 'backend/daily_state.sql' ? 'planner_daily_state' : 'schedules'
     return new ApiError(
       500,
       'SCHEMA_ERROR',
-      'schedules 테이블 스키마가 없습니다. backend/schedules.sql을 먼저 실행해 주세요.',
+      `${tableLabel} 테이블 스키마가 없습니다. ${schemaFile}을 먼저 실행해 주세요.`,
     )
   }
   return new ApiError(500, 'DB_ERROR', '데이터베이스 오류가 발생했습니다.')
@@ -824,6 +839,11 @@ async function handle(req: Request): Promise<Response> {
       supabaseAnonKey,
       channel: REALTIME_CHANNEL,
       event: REALTIME_EVENT,
+      events: {
+        schedules: REALTIME_EVENT,
+        ddays: REALTIME_DDAY_EVENT,
+        dailyState: REALTIME_DAILY_STATE_EVENT,
+      },
     })
   }
 
@@ -866,6 +886,12 @@ async function handle(req: Request): Promise<Response> {
     const id = decodeURIComponent(ddayMatch[1])
     if (method === 'PATCH') return updateDday(req, id)
     if (method === 'DELETE') return deleteDday(id)
+  }
+
+  if (path === '/v1/daily-state') {
+    if (method === 'GET') return getDailyState(req)
+    if (method === 'PUT') return upsertDailyState(req, 'PUT')
+    if (method === 'PATCH') return upsertDailyState(req, 'PATCH')
   }
 
   throw new ApiError(404, 'NOT_FOUND', '엔드포인트를 찾을 수 없습니다.')
@@ -1224,6 +1250,266 @@ async function deleteDday(id: string) {
   if (!data) throw new ApiError(404, 'NOT_FOUND', 'D-Day를 찾을 수 없습니다.')
   await notifyDdayChange('delete', id)
   return jsonResponse({ deleted: true, id }, 200)
+}
+
+interface MitSlot {
+  slot: number
+  text: string
+  done: boolean
+  scheduleId: string | null
+}
+
+function emptyMitSlots(): MitSlot[] {
+  return [0, 1, 2].map((idx) => ({
+    slot: idx + 1,
+    text: '',
+    done: false,
+    scheduleId: null,
+  }))
+}
+
+function normalizeMitInput(raw: unknown, fields?: Record<string, string>): MitSlot[] {
+  if (!Array.isArray(raw)) {
+    if (fields) fields.mit = 'mit는 배열이어야 합니다.'
+    return emptyMitSlots()
+  }
+  return [0, 1, 2].map((idx) => {
+    const item = raw[idx]
+    if (item === undefined || item === null) {
+      return { slot: idx + 1, text: '', done: false, scheduleId: null }
+    }
+    if (typeof item === 'string') {
+      return { slot: idx + 1, text: item.trim(), done: false, scheduleId: null }
+    }
+    if (typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>
+      if (obj.text !== undefined && obj.text !== null && typeof obj.text !== 'string') {
+        if (fields) fields.mit = 'mit 항목의 text는 문자열이어야 합니다.'
+      }
+      const rawScheduleId = obj.scheduleId ?? obj.schedule_id
+      const scheduleId =
+        typeof rawScheduleId === 'string' && rawScheduleId.trim() ? rawScheduleId.trim() : null
+      return {
+        slot: idx + 1,
+        text: typeof obj.text === 'string' ? obj.text : '',
+        done: Boolean(obj.done),
+        scheduleId,
+      }
+    }
+    if (fields) fields.mit = 'mit 항목은 객체 또는 문자열이어야 합니다.'
+    return { slot: idx + 1, text: '', done: false, scheduleId: null }
+  })
+}
+
+function normalizeHabitCountsInput(
+  raw: unknown,
+  fields?: Record<string, string>,
+): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (fields) fields.habit_counts = 'habit_counts는 객체여야 합니다.'
+    return {}
+  }
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      if (fields) fields.habit_counts = 'habit_counts의 값은 0 이상의 숫자여야 합니다.'
+      continue
+    }
+    if (v > 0) {
+      out[String(k)] = Math.min(999, Math.round(v))
+    }
+  }
+  return out
+}
+
+function normalizePomodoroInput(
+  raw: unknown,
+  fields?: Record<string, string>,
+): { sessions: number; totalMinutes: number } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (fields) fields.pomodoro = 'pomodoro는 객체여야 합니다.'
+    return { sessions: 0, totalMinutes: 0 }
+  }
+  const obj = raw as Record<string, unknown>
+  const rawSessions = obj.sessions
+  const rawMinutes = obj.totalMinutes ?? obj.total_minutes
+
+  if (
+    rawSessions !== undefined &&
+    (typeof rawSessions !== 'number' || !Number.isFinite(rawSessions) || rawSessions < 0)
+  ) {
+    if (fields) fields.pomodoro = 'pomodoro.sessions는 0 이상의 숫자여야 합니다.'
+  }
+  if (
+    rawMinutes !== undefined &&
+    (typeof rawMinutes !== 'number' || !Number.isFinite(rawMinutes) || rawMinutes < 0)
+  ) {
+    if (fields) fields.pomodoro = 'pomodoro.totalMinutes는 0 이상의 숫자여야 합니다.'
+  }
+
+  return {
+    sessions:
+      typeof rawSessions === 'number' && Number.isFinite(rawSessions) && rawSessions > 0
+        ? Math.round(rawSessions)
+        : 0,
+    totalMinutes:
+      typeof rawMinutes === 'number' && Number.isFinite(rawMinutes) && rawMinutes > 0
+        ? Math.round(rawMinutes)
+        : 0,
+  }
+}
+
+function toApiDailyState(row: Record<string, unknown> | null, targetDate: string) {
+  const mit = row && Array.isArray(row.mit) ? normalizeMitInput(row.mit) : emptyMitSlots()
+  const habit_counts =
+    row && row.habit_counts && typeof row.habit_counts === 'object' && !Array.isArray(row.habit_counts)
+      ? normalizeHabitCountsInput(row.habit_counts)
+      : {}
+  const pomodoro =
+    row && row.pomodoro && typeof row.pomodoro === 'object' && !Array.isArray(row.pomodoro)
+      ? normalizePomodoroInput(row.pomodoro)
+      : { sessions: 0, totalMinutes: 0 }
+  const memo = row && typeof row.memo === 'string' ? row.memo : ''
+
+  return {
+    date: targetDate,
+    mit,
+    habit_counts,
+    pomodoro,
+    memo,
+    created_at: row ? toKstIsoString(row.created_at) : null,
+    updated_at: row ? toKstIsoString(row.updated_at) : null,
+  }
+}
+
+async function getDailyState(req: Request) {
+  const url = new URL(req.url)
+  const dateParam = url.searchParams.get('date')
+  const targetDate =
+    dateParam === null || dateParam.trim() === '' ? todayKst() : dateParam.trim()
+
+  if (!isDateString(targetDate)) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'date는 YYYY-MM-DD 형식이어야 합니다.',
+      { date: 'date는 YYYY-MM-DD 형식이어야 합니다.' },
+    )
+  }
+
+  const { data, error } = await db()
+    .from('planner_daily_state')
+    .select(DAILY_STATE_SELECT)
+    .eq('date', targetDate)
+    .maybeSingle()
+
+  if (error) throw dbError(error, 'backend/daily_state.sql')
+  return jsonResponse(
+    toApiDailyState((data ?? null) as Record<string, unknown> | null, targetDate),
+    200,
+  )
+}
+
+async function upsertDailyState(req: Request, mode: 'PUT' | 'PATCH') {
+  const url = new URL(req.url)
+  const body = await readBody(req)
+  const fields: Record<string, string> = {}
+
+  const rawQueryDate = url.searchParams.get('date')
+  const queryDate = rawQueryDate !== null ? rawQueryDate.trim() : ''
+  if (rawQueryDate !== null && queryDate !== '' && !isDateString(queryDate)) {
+    fields.date = 'date는 YYYY-MM-DD 형식이어야 합니다.'
+  }
+
+  let bodyDate = ''
+  if ('date' in body && body.date !== undefined && body.date !== null && body.date !== '') {
+    if (typeof body.date !== 'string' || !isDateString(body.date.trim())) {
+      fields.date = 'date는 YYYY-MM-DD 형식이어야 합니다.'
+    } else {
+      bodyDate = body.date.trim()
+    }
+  }
+
+  if (!fields.date && queryDate && bodyDate && queryDate !== bodyDate) {
+    fields.date = '쿼리 date와 본문 date가 일치하지 않습니다.'
+  }
+
+  const targetDate = bodyDate || queryDate || todayKst()
+
+  const hasMit = 'mit' in body || 'mitList' in body
+  const rawMit = 'mit' in body ? body.mit : body.mitList
+  const hasHabits = 'habit_counts' in body || 'habitCounts' in body
+  const rawHabits = 'habit_counts' in body ? body.habit_counts : body.habitCounts
+  const hasPomodoro = 'pomodoro' in body || 'pomodoroStats' in body
+  const rawPomodoro = 'pomodoro' in body ? body.pomodoro : body.pomodoroStats
+  const hasMemo = 'memo' in body
+  const rawMemo = body.memo
+
+  if (mode === 'PATCH' && !hasMit && !hasHabits && !hasPomodoro && !hasMemo) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      '수정할 필드를 하나 이상 입력해 주세요.',
+    )
+  }
+
+  const nextMit = hasMit ? normalizeMitInput(rawMit, fields) : emptyMitSlots()
+  const nextHabits = hasHabits ? normalizeHabitCountsInput(rawHabits, fields) : {}
+  const nextPomodoro = hasPomodoro
+    ? normalizePomodoroInput(rawPomodoro, fields)
+    : { sessions: 0, totalMinutes: 0 }
+
+  let nextMemo = ''
+  if (hasMemo) {
+    if (rawMemo !== null && typeof rawMemo !== 'string') {
+      fields.memo = 'memo는 문자열이거나 null이어야 합니다.'
+    } else {
+      nextMemo = rawMemo ?? ''
+    }
+  }
+
+  if (Object.keys(fields).length > 0) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      Object.values(fields)[0],
+      fields,
+    )
+  }
+
+  let baseState = toApiDailyState(null, targetDate)
+  if (mode === 'PATCH') {
+    const { data: existing, error: fetchError } = await db()
+      .from('planner_daily_state')
+      .select(DAILY_STATE_SELECT)
+      .eq('date', targetDate)
+      .maybeSingle()
+
+    if (fetchError) throw dbError(fetchError, 'backend/daily_state.sql')
+    baseState = toApiDailyState((existing ?? null) as Record<string, unknown> | null, targetDate)
+  }
+
+  const upsertPayload = {
+    date: targetDate,
+    mit: hasMit ? nextMit : mode === 'PATCH' ? baseState.mit : emptyMitSlots(),
+    habit_counts: hasHabits ? nextHabits : mode === 'PATCH' ? baseState.habit_counts : {},
+    pomodoro: hasPomodoro
+      ? nextPomodoro
+      : mode === 'PATCH'
+        ? baseState.pomodoro
+        : { sessions: 0, totalMinutes: 0 },
+    memo: hasMemo ? nextMemo : mode === 'PATCH' ? baseState.memo : '',
+  }
+
+  const { data, error } = await db()
+    .from('planner_daily_state')
+    .upsert(upsertPayload, { onConflict: 'date' })
+    .select(DAILY_STATE_SELECT)
+    .single()
+
+  if (error) throw dbError(error, 'backend/daily_state.sql')
+  await notifyDailyStateChange(mode === 'PUT' ? 'upsert' : 'update', targetDate)
+  return jsonResponse(toApiDailyState(data as Record<string, unknown>, targetDate), 200)
 }
 
 const handler = async (req: Request) => {
