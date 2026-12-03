@@ -3,16 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <script>
-    try { document.documentElement.dataset.theme = JSON.parse(localStorage.getItem("muse_planner_ui_prefs_v2"))?.theme === "light" ? "light" : "dark"; } catch {}
-  </script>
   <title>월간 리포트 · Muse Planner</title>
-  <meta name="theme-color" content="#0b0d13" />
+  <meta name="theme-color" content="#0a0d14" />
+  <script>
+    try {
+      const savedPrefs = JSON.parse(localStorage.getItem("muse_planner_ui_prefs_v2"));
+      const theme = savedPrefs?.theme === "light" ? "light" : "dark";
+      document.documentElement.dataset.theme = theme;
+      document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#f3f5fa" : "#0a0d14");
+    } catch {}
+  </script>
   <link rel="icon" href="./icons/icon-192.png" />
-  <link rel="stylesheet" as="style" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
-  <link rel="stylesheet" href="./css/stats.css?v=20261120-01" />
-  <script defer src="./js/api.js?v=20261115-07"></script>
-  <script defer src="./js/stats.js?v=20261120-01"></script>
+  <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
+  <link rel="stylesheet" href="./css/stats.css?v=20261203-01" />
+  <script defer src="./js/api.js?v=20261203-01"></script>
+  <script defer src="./js/stats.js?v=20261203-01"></script>
 </head>
 <body>
   <header class="topbar">
@@ -22,10 +27,10 @@
   </header>
   <main>
     <div class="report-heading"><div class="heading-copy"><h1>월간 리포트</h1><p>이번 달의 계획과 완료 기록을 돌아보세요.</p></div>
-      <div class="month-controls"><button id="prevMonth" aria-label="이전 달">〈</button><label class="sr-only" for="reportMonth">조회할 월</label><input id="reportMonth" type="month" min="1900-01" max="9999-12" /><button id="nextMonth" aria-label="다음 달">〉</button><button id="thisMonth">이번 달</button></div>
+      <div class="month-controls"><button type="button" id="prevMonth" aria-label="이전 달">〈</button><label class="sr-only" for="reportMonth">조회할 월</label><input id="reportMonth" type="month" min="1900-01" max="9999-12" /><button type="button" id="nextMonth" aria-label="다음 달">〉</button><button type="button" id="thisMonth">이번 달</button></div>
     </div>
     <p id="reportStatus" role="status" aria-live="polite"></p>
-    <div id="reportError" class="error" role="alert" hidden><p id="errorText"></p><button id="retry">다시 시도</button> <a href="./index.html">플래너에서 로그인하기 →</a></div>
+    <div id="reportError" class="error" role="alert" hidden><p id="errorText"></p><button type="button" id="retry">다시 시도</button> <a href="./index.html">플래너에서 로그인하기 →</a></div>
     <div id="reportContent" hidden>
       <section class="metrics" aria-label="월간 핵심 지표">
         <article class="card metric blue">

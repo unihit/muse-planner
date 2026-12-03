@@ -87,7 +87,41 @@
     return JSON.parse(JSON.stringify(obj));
   }
 
+  function safeSetItem(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (err) {
+      const isQuota =
+        err &&
+        (err.name === "QuotaExceededError" ||
+          err.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+          err.code === 22 ||
+          err.code === 1014);
+      if (isQuota) {
+        try {
+          const cacheKeys = [];
+          for (let i = 0; i < localStorage.length; i += 1) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(SCHEDULE_CACHE_PREFIX)) cacheKeys.push(k);
+          }
+          cacheKeys.sort();
+          const removeCount = Math.max(1, cacheKeys.length - 30);
+          for (let i = 0; i < Math.min(cacheKeys.length, removeCount); i += 1) {
+            localStorage.removeItem(cacheKeys[i]);
+          }
+          localStorage.setItem(key, value);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+  }
+
   function clampInt(val, min, max, fallback) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return fallback;
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, Math.round(n)));
@@ -107,6 +141,9 @@
   });
 
   function getKstDateTimeParts(dateObj = new Date()) {
+    if (!(dateObj instanceof Date) || Number.isNaN(dateObj.getTime())) {
+      return { date: "", hour: NaN, minute: NaN, totalMin: NaN };
+    }
     const map = {};
     for (const part of KST_DATETIME_FORMATTER.formatToParts(dateObj)) {
       if (part.type !== "literal") {
@@ -219,7 +256,7 @@
       localExplicit: mode === "local" ? Boolean(next?.localExplicit) : false,
       supabaseExplicit: mode === "supabase" ? Boolean(next?.supabaseExplicit) : false
     };
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
+    safeSetItem(SETTINGS_KEY, JSON.stringify(merged));
     return merged;
   }
 
@@ -302,6 +339,7 @@
       clearTimeout(cloudPrefsSyncTimer);
       cloudPrefsSyncTimer = null;
     }
+    if (getSettings().mode !== "supabase") return;
     try {
       const normalized = normalizePrefs(prefs);
       const sig = JSON.stringify({ ...normalized, _updatedAt: 0 });
@@ -324,6 +362,7 @@
   }
 
   function scheduleCloudPrefsPush(prefs) {
+    if (getSettings().mode !== "supabase") return;
     if (cloudPrefsSyncTimer) clearTimeout(cloudPrefsSyncTimer);
     cloudPrefsSyncTimer = setTimeout(() => {
       cloudPrefsSyncTimer = null;
@@ -339,13 +378,14 @@
     if (prefs && typeof prefs === "object") {
       prefs._updatedAt = normalized._updatedAt;
     }
-    localStorage.setItem(PREFS_KEY, JSON.stringify(normalized));
+    safeSetItem(PREFS_KEY, JSON.stringify(normalized));
     if (!options.skipCloudSync) {
       scheduleCloudPrefsPush(normalized);
     }
   }
 
   async function syncPrefsFromCloud() {
+    if (getSettings().mode !== "supabase") return null;
     try {
       const sb = await getSupabaseClient().catch(() => null);
       if (!sb) return null;
@@ -401,10 +441,13 @@
   }
 
   function normalizeScheduleRecord(raw, fallbackDate) {
-    const isBacklog = raw?.date === null || (raw?.date === undefined && fallbackDate === null);
-    const dateStr = isBacklog ? null : raw?.date || fallbackDate || todayKst();
+    raw = raw && typeof raw === "object" ? raw : {};
+    const isBacklog = raw.date === null || (raw.date === undefined && fallbackDate === null);
+    const dateStr = isBacklog ? null : raw.date || fallbackDate || todayKst();
     const type = ["schedule", "task", "reminder"].includes(raw.type) ? raw.type : "schedule";
     const source = raw.source === "muse" ? "muse" : "app";
+    const hasExplicitStartAt = Object.prototype.hasOwnProperty.call(raw, "start_at");
+    const hasExplicitEndAt = Object.prototype.hasOwnProperty.call(raw, "end_at");
 
     let startMin = null;
     let endMin = null;
@@ -417,7 +460,7 @@
         startMin = dateStr && sp.date < dateStr ? 0 : sp.totalMin;
         hasStartAt = true;
       }
-    } else if (!isBacklog && typeof raw.startMin === "number") {
+    } else if (!isBacklog && !hasExplicitStartAt && typeof raw.startMin === "number") {
       startMin = clampInt(raw.startMin, 0, 1425, 540);
       hasStartAt = true;
     }
@@ -425,13 +468,12 @@
     if (!isBacklog && raw.end_at && hasStartAt) {
       const ep = getKstDateTimeParts(new Date(raw.end_at));
       if (Number.isFinite(ep.totalMin)) {
-        let candidateEnd = dateStr && ep.date > dateStr && ep.totalMin === 0 ? 1440 : ep.totalMin;
-        if (dateStr && ep.date > dateStr && ep.totalMin > 0) candidateEnd = 1440;
-        endMin = Math.max(startMin + 15, candidateEnd);
+        const candidateEnd = dateStr && ep.date > dateStr ? 1440 : ep.totalMin;
+        endMin = Math.min(1440, Math.max(startMin, candidateEnd));
         hasEndAt = true;
       }
-    } else if (!isBacklog && typeof raw.endMin === "number" && hasStartAt) {
-      endMin = Math.max(startMin + 15, clampInt(raw.endMin, 15, 1440, startMin + 30));
+    } else if (!isBacklog && !hasExplicitEndAt && typeof raw.endMin === "number" && hasStartAt) {
+      endMin = Math.min(1440, Math.max(startMin, clampInt(raw.endMin, 0, 1440, startMin + 30)));
       hasEndAt = true;
     }
 
@@ -494,7 +536,7 @@
   }
 
   function saveLocalSchedules(dateStr, items) {
-    localStorage.setItem(DAY_STORAGE_PREFIX + dateStr, JSON.stringify(sortSchedules(items)));
+    safeSetItem(DAY_STORAGE_PREFIX + dateStr, JSON.stringify(sortSchedules(items)));
   }
 
   function loadLocalBacklog() {
@@ -511,7 +553,7 @@
   }
 
   function saveLocalBacklog(items) {
-    localStorage.setItem(BACKLOG_STORAGE_KEY, JSON.stringify(sortSchedules(items)));
+    safeSetItem(BACKLOG_STORAGE_KEY, JSON.stringify(sortSchedules(items)));
   }
 
   function ensureLocalDemoSeed(dateStr) {
@@ -637,7 +679,7 @@
   }
 
   function saveWidgetsState(dateStr, state) {
-    localStorage.setItem(
+    safeSetItem(
       WIDGETS_STORAGE_PREFIX + dateStr,
       JSON.stringify({
         youtubeList: state?.youtubeList || [],
@@ -684,11 +726,7 @@
 
   function setCachedSchedules(dateStr, items) {
     if (!dateStr || !Array.isArray(items)) return;
-    try {
-      localStorage.setItem(SCHEDULE_CACHE_PREFIX + dateStr, JSON.stringify(sortSchedules(items)));
-    } catch {
-      // ignore quota errors
-    }
+    safeSetItem(SCHEDULE_CACHE_PREFIX + dateStr, JSON.stringify(sortSchedules(items)));
   }
 
   function clearCachedSchedules(dateStr) {
@@ -710,11 +748,7 @@
 
   function setCachedBacklog(items) {
     if (!Array.isArray(items)) return;
-    try {
-      localStorage.setItem(BACKLOG_CACHE_KEY, JSON.stringify(sortSchedules(items)));
-    } catch {
-      // ignore quota errors
-    }
+    safeSetItem(BACKLOG_CACHE_KEY, JSON.stringify(sortSchedules(items)));
   }
 
   function invalidateScheduleCache(target = "all") {
@@ -746,11 +780,16 @@
     if (prevDate === undefined) {
       // 이전 날짜를 모르면 다른 날짜 캐시에 동일 id가 남아 있지 않도록 정리
       try {
+        const keys = [];
         for (let i = 0; i < localStorage.length; i += 1) {
           const k = localStorage.key(i);
-          if (!k || !k.startsWith(SCHEDULE_CACHE_PREFIX)) continue;
+          if (k && k.startsWith(SCHEDULE_CACHE_PREFIX)) keys.push(k);
+        }
+        for (const k of keys) {
           const d = k.slice(SCHEDULE_CACHE_PREFIX.length);
           if (d !== normalized.date) {
+            const raw = localStorage.getItem(k);
+            if (!raw || !raw.includes(normalized.id)) continue;
             const list = getCachedSchedules(d);
             if (list && list.some((item) => item.id === normalized.id)) {
               setCachedSchedules(d, list.filter((item) => item.id !== normalized.id));
@@ -789,11 +828,12 @@
   /* -------------------- Supabase Auth & DB 어댑터 -------------------- */
 
   let supabaseClientPromise = null;
+  const appliedRoutineDates = new Set();
 
   async function getSupabaseClient() {
     if (!supabaseClientPromise) {
-      supabaseClientPromise = import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm").then(
-        ({ createClient }) =>
+      supabaseClientPromise = import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm")
+        .then(({ createClient }) =>
           createClient(SUPABASE_DEFAULT_URL, SUPABASE_DEFAULT_ANON_KEY, {
             auth: {
               persistSession: true,
@@ -801,7 +841,11 @@
               detectSessionInUrl: false
             }
           })
-      );
+        )
+        .catch((err) => {
+          supabaseClientPromise = null;
+          throw err;
+        });
     }
     return supabaseClientPromise;
   }
@@ -820,12 +864,22 @@
       password: String(password || "")
     });
     if (error) throw new Error(error.message || "로그인에 실패했습니다.");
+    appliedRoutineDates.clear();
+    lastCloudPushedPrefsSig = "";
     const cur = getSettings();
     saveSettings({ ...cur, mode: "supabase", localExplicit: false, supabaseExplicit: true });
     return data?.session ?? null;
   }
 
   async function signOutSupabase() {
+    if (cloudPrefsSyncTimer) {
+      clearTimeout(cloudPrefsSyncTimer);
+      cloudPrefsSyncTimer = null;
+    }
+    lastCloudPushedPrefsSig = "";
+    appliedRoutineDates.clear();
+    invalidateScheduleCache("all");
+    clearCachedDdays();
     const sb = await getSupabaseClient();
     const { error } = await sb.auth.signOut();
     if (error) throw new Error(error.message);
@@ -844,14 +898,14 @@
     const settings = getSettings();
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
+      const sb = await getSupabaseClient();
       if (applyRoutines) {
         try {
-          await applyRoutinesForDate(dateStr);
+          await applyRoutinesForDate(dateStr, { includePast: false, supabaseClient: sb });
         } catch {
           // 루틴 적용 실패 시에도 기존 일정 조회는 유지
         }
       }
-      const sb = await getSupabaseClient();
       const { data, error } = await sb
         .from("schedules")
         .select(SCHEDULE_COLUMNS)
@@ -944,9 +998,14 @@
       setCachedBacklog(cachedBacklog.filter((item) => item.id !== id));
     }
     try {
+      const keys = [];
       for (let i = 0; i < localStorage.length; i += 1) {
         const k = localStorage.key(i);
-        if (!k || !k.startsWith(SCHEDULE_CACHE_PREFIX)) continue;
+        if (k && k.startsWith(SCHEDULE_CACHE_PREFIX)) keys.push(k);
+      }
+      for (const k of keys) {
+        const raw = localStorage.getItem(k);
+        if (!raw || !raw.includes(id)) continue;
         const d = k.slice(SCHEDULE_CACHE_PREFIX.length);
         const list = getCachedSchedules(d);
         if (list && list.some((item) => item.id === id)) {
@@ -976,6 +1035,9 @@
         source: payload.source || "app",
         memo: payload.memo ?? null
       };
+      if (payload?.template_id !== undefined) {
+        insertRow.template_id = payload.template_id ?? null;
+      }
       const { data, error } = await sb
         .from("schedules")
         .insert(insertRow)
@@ -1013,13 +1075,35 @@
     return created;
   }
 
+  const PATCHABLE_SCHEDULE_FIELDS = new Set([
+    "date",
+    "start_at",
+    "end_at",
+    "title",
+    "type",
+    "done",
+    "done_at",
+    "source",
+    "memo",
+    "template_id"
+  ]);
+
   async function patchSchedule(id, patch, dateHint) {
     const settings = getSettings();
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
-      const updates = { ...patch };
-      if ("done" in updates) {
+      const updates = {};
+      for (const [k, v] of Object.entries(patch || {})) {
+        if (PATCHABLE_SCHEDULE_FIELDS.has(k)) {
+          updates[k] = v;
+        }
+      }
+      if (updates.date === null) {
+        updates.start_at = null;
+        updates.end_at = null;
+      }
+      if ("done" in updates && !("done_at" in updates)) {
         updates.done_at = updates.done ? new Date().toISOString() : null;
       }
       const { data, error } = await sb
@@ -1051,6 +1135,7 @@
       type: patch.type ?? prev.type,
       source: patch.source ?? prev.source,
       memo: "memo" in patch ? patch.memo : prev.memo,
+      template_id: "template_id" in patch ? patch.template_id : prev.template_id,
       start_at: nextIsBacklog ? null : "start_at" in patch ? patch.start_at : prev.start_at,
       end_at: nextIsBacklog ? null : "end_at" in patch ? patch.end_at : prev.end_at,
       done: "done" in patch ? patch.done : prev.done,
@@ -1135,14 +1220,21 @@
 
   const holidayYearCache = new Map();
   let lunarFormatter = null;
-  try {
-    lunarFormatter = new Intl.DateTimeFormat("en-u-ca-chinese", {
-      timeZone: "UTC",
-      month: "numeric",
-      day: "numeric"
-    });
-  } catch {
-    lunarFormatter = null;
+  for (const locale of ["en-u-ca-dangi", "en-u-ca-chinese"]) {
+    try {
+      const fmt = new Intl.DateTimeFormat(locale, {
+        timeZone: "UTC",
+        month: "numeric",
+        day: "numeric"
+      });
+      if (/dangi|chinese/i.test(fmt.resolvedOptions().calendar || "")) {
+        lunarFormatter = fmt;
+        break;
+      }
+      if (!lunarFormatter) lunarFormatter = fmt;
+    } catch {
+      // try next calendar locale
+    }
   }
 
   function parseHolidayDateParts(dateStr) {
@@ -1173,7 +1265,7 @@
       const parts = lunarFormatter.formatToParts(utcDate);
       const m = parts.find((p) => p.type === "month")?.value;
       const d = parts.find((p) => p.type === "day")?.value;
-      if (!m || !d || /bis/i.test(m)) return null;
+      if (!m || !d || !/^\d+$/.test(m)) return null;
       return `${Number(m)}-${Number(d)}`;
     } catch {
       return null;
@@ -1181,6 +1273,7 @@
   }
 
   function getKoreanHolidaysForYear(year) {
+    if (!Number.isFinite(year)) return new Map();
     if (holidayYearCache.has(year)) return holidayYearCache.get(year);
 
     const holidays = new Map();
@@ -1209,9 +1302,10 @@
     const scanStart = Date.UTC(year - 1, 11, 20);
     const scanEnd = Date.UTC(year + 1, 0, 10);
     const addLunarHoliday = (ymd, name) => {
-      if (!ymd.startsWith(`${year}-`)) return;
+      if (!ymd.startsWith(`${year}-`)) return false;
       const prev = holidays.get(ymd);
       holidays.set(ymd, prev ? `${prev} · ${name}` : name);
+      return Boolean(prev);
     };
 
     const seollalDays = [];
@@ -1229,10 +1323,10 @@
         seollalDays.push(prevYmd, curYmd, nextYmd);
       } else if (md === "4-8") {
         const curYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
-        addLunarHoliday(curYmd, "부처님오신날");
+        const overlapped = addLunarHoliday(curYmd, "부처님오신날");
         if (curYmd.startsWith(`${year}-`)) {
           const dow = new Date(ts).getUTCDay();
-          if (dow === 0 || dow === 6) subCandidates.push(curYmd);
+          if (dow === 0 || dow === 6 || overlapped) subCandidates.push(curYmd);
         }
       } else if (md === "8-15") {
         const prevYmd = formatHolidayYmd(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() - 1);
@@ -1245,11 +1339,14 @@
       }
     }
 
-    // 설날·추석 연휴는 일요일과 겹칠 때 대체공휴일 적용
+    // 설날·추석 연휴는 일요일 또는 다른 공휴일과 겹칠 때 대체공휴일 적용
     [seollalDays, chuseokDays].forEach((group) => {
-      const hasSunday = group.some((d) => d.startsWith(`${year}-`) && parseHolidayDateParts(d).dow === 0);
-      if (hasSunday) {
-        const last = group.filter((d) => d.startsWith(`${year}-`)).pop();
+      const inYear = group.filter((d) => d.startsWith(`${year}-`));
+      const hasConflict = inYear.some(
+        (d) => parseHolidayDateParts(d).dow === 0 || (holidays.get(d) || "").includes(" · ")
+      );
+      if (hasConflict) {
+        const last = inYear.pop();
         if (last) subCandidates.push(last);
       }
     });
@@ -1276,6 +1373,7 @@
   function getKoreanHolidayName(dateStr) {
     if (!dateStr) return "";
     const { year } = parseHolidayDateParts(dateStr);
+    if (!Number.isFinite(year)) return "";
     return getKoreanHolidaysForYear(year).get(dateStr) || "";
   }
 
@@ -1321,7 +1419,7 @@
   }
 
   function saveLocalRoutines(list) {
-    localStorage.setItem(ROUTINE_TEMPLATES_KEY, JSON.stringify(list));
+    safeSetItem(ROUTINE_TEMPLATES_KEY, JSON.stringify(list));
   }
 
   function applyLocalRoutinesForDate(dateStr, options = {}) {
@@ -1339,10 +1437,10 @@
     }
 
     const appliedSet = new Set(appliedIds);
+    const initialAppliedSize = appliedSet.size;
     const dow = getKstWeekday(dateStr);
     const isHoliday = Boolean(getKoreanHolidayName(dateStr));
-    const todayStr = todayKst();
-    const nowMin = nowKstMinutes();
+    const { date: todayStr, totalMin: nowMin } = getKstDateTimeParts(new Date());
     const dayList = loadLocalSchedules(dateStr);
     let updatedCount = 0;
 
@@ -1358,7 +1456,7 @@
       });
 
       if (matchingExisting) {
-        if (matchingExisting.template_id !== tpl.id) {
+        if (!matchingExisting.template_id) {
           matchingExisting.template_id = tpl.id;
           updatedCount += 1;
         }
@@ -1368,7 +1466,7 @@
 
       if (appliedSet.has(tpl.id)) continue;
 
-      if (!includePast && dateStr === todayStr && startMin !== null && startMin < nowMin) {
+      if (!includePast && (dateStr < todayStr || (dateStr === todayStr && startMin !== null && startMin < nowMin))) {
         continue;
       }
 
@@ -1402,7 +1500,9 @@
       updatedCount += 1;
     }
 
-    localStorage.setItem(ROUTINE_APPLIED_PREFIX + dateStr, JSON.stringify([...appliedSet]));
+    if (appliedSet.size !== initialAppliedSize) {
+      safeSetItem(ROUTINE_APPLIED_PREFIX + dateStr, JSON.stringify([...appliedSet]));
+    }
     if (updatedCount > 0) {
       saveLocalSchedules(dateStr, dayList);
     }
@@ -1450,6 +1550,7 @@
         .select(ROUTINE_COLUMNS)
         .single();
       if (error) throw new Error(error.message);
+      appliedRoutineDates.clear();
       return normalizeRoutineTemplate(data);
     }
 
@@ -1492,6 +1593,7 @@
         .select(ROUTINE_COLUMNS)
         .single();
       if (error) throw new Error(error.message);
+      appliedRoutineDates.clear();
       return normalizeRoutineTemplate(data);
     }
 
@@ -1515,6 +1617,7 @@
       const sb = await getSupabaseClient();
       const { error } = await sb.from("routine_templates").delete().eq("id", id);
       if (error) throw new Error(error.message);
+      appliedRoutineDates.clear();
       return;
     }
 
@@ -1523,17 +1626,25 @@
   }
 
   async function applyRoutinesForDate(dateStr, options = {}) {
-    const { includePast = false } = options;
+    const { includePast = false, force = false, supabaseClient = null } = options;
     const settings = getSettings();
     if (settings.mode === "supabase") {
-      await requireSupabaseSession();
-      const sb = await getSupabaseClient();
+      if (!includePast && dateStr < todayKst()) return 0;
+      if (!includePast && !force && appliedRoutineDates.has(dateStr)) return 0;
+      let sb = supabaseClient;
+      if (!sb) {
+        await requireSupabaseSession();
+        sb = await getSupabaseClient();
+      }
       const { data, error } = await sb.rpc("apply_routines_for_date", {
         target_date: dateStr,
         include_past: Boolean(includePast)
       });
       if (error) throw new Error(error.message);
-      return Number(data) || 0;
+      const inserted = Number(data) || 0;
+      if (!includePast) appliedRoutineDates.add(dateStr);
+      if (inserted > 0) invalidateScheduleCache(dateStr);
+      return inserted;
     }
     return applyLocalRoutinesForDate(dateStr, options);
   }
@@ -1570,7 +1681,7 @@
   }
 
   function saveLocalDdays(list) {
-    localStorage.setItem(DDAYS_STORAGE_KEY, JSON.stringify((list || []).map(normalizeDdayRecord)));
+    safeSetItem(DDAYS_STORAGE_KEY, JSON.stringify((list || []).map(normalizeDdayRecord)));
   }
 
   function getCachedDdays() {
@@ -1585,12 +1696,18 @@
   }
 
   function setCachedDdays(list) {
+    safeSetItem(DDAYS_CACHE_KEY, JSON.stringify((list || []).map(normalizeDdayRecord)));
+  }
+
+  function clearCachedDdays() {
     try {
-      localStorage.setItem(DDAYS_CACHE_KEY, JSON.stringify((list || []).map(normalizeDdayRecord)));
+      localStorage.removeItem(DDAYS_CACHE_KEY);
     } catch {
-      // ignore storage quota
+      // ignore
     }
   }
+
+  let ddayMigrationPromise = null;
 
   async function fetchDdays() {
     const settings = getSettings();
@@ -1617,16 +1734,30 @@
               icon: String(d.icon || "📌").trim().slice(0, 8) || "📌"
             }));
           if (rows.length > 0) {
-            const { data: inserted } = await sb
-              .from("planner_ddays")
-              .insert(rows)
-              .select(DDAY_COLUMNS);
-            if (Array.isArray(inserted) && inserted.length > 0) {
-              list = inserted.map(normalizeDdayRecord);
+            if (!ddayMigrationPromise) {
+              ddayMigrationPromise = (async () => {
+                const { data: inserted, error: insertError } = await sb
+                  .from("planner_ddays")
+                  .insert(rows)
+                  .select(DDAY_COLUMNS);
+                if (!insertError && Array.isArray(inserted) && inserted.length === rows.length) {
+                  curPrefs.ddays = [];
+                  savePrefs(curPrefs);
+                  return inserted.map(normalizeDdayRecord);
+                }
+                return [];
+              })().finally(() => {
+                ddayMigrationPromise = null;
+              });
             }
+            const migrated = await ddayMigrationPromise;
+            if (migrated.length > 0) {
+              list = migrated;
+            }
+          } else {
+            curPrefs.ddays = [];
+            savePrefs(curPrefs);
           }
-          curPrefs.ddays = [];
-          savePrefs(curPrefs);
         }
       }
 
@@ -1657,8 +1788,10 @@
         .single();
       if (error) throw new Error(error.message);
       const created = normalizeDdayRecord(data);
-      const cached = getCachedDdays() || [];
-      setCachedDdays([...cached.filter((d) => d.id !== created.id), created]);
+      const cached = getCachedDdays();
+      if (cached !== null) {
+        setCachedDdays([...cached.filter((d) => d.id !== created.id), created]);
+      }
       return created;
     }
 
@@ -1695,8 +1828,10 @@
         .single();
       if (error) throw new Error(error.message);
       const updated = normalizeDdayRecord(data);
-      const cached = getCachedDdays() || [];
-      setCachedDdays(cached.map((d) => (d.id === id ? updated : d)));
+      const cached = getCachedDdays();
+      if (cached !== null) {
+        setCachedDdays(cached.map((d) => (d.id === id ? updated : d)));
+      }
       return updated;
     }
 
@@ -1780,6 +1915,7 @@
     deleteRoutineTemplate,
     applyRoutinesForDate,
     getCachedDdays,
+    clearCachedDdays,
     fetchDdays,
     createDday,
     patchDday,

@@ -104,6 +104,7 @@ button {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
 }
 
@@ -896,7 +897,7 @@ html[data-theme="light"] .island-expanded {
   color: var(--text-muted);
   background: var(--surface-2);
   border: 1px solid var(--border);
-  transition: all 0.18s ease;
+  transition: color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
 }
 
 .icon-btn:hover:not(:disabled) {
@@ -950,7 +951,7 @@ html[data-theme="light"] .theme-toggle-btn .icon-moon {
   font-weight: 600;
   background: var(--surface-3);
   color: var(--text);
-  transition: 0.15s;
+  transition: filter 0.15s ease, background-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
 }
 
@@ -1039,7 +1040,7 @@ html[data-theme="light"] .action-btn {
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .api-pill:hover {
@@ -1060,7 +1061,7 @@ html[data-theme="light"] .action-btn {
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .settings-trigger-btn:hover {
@@ -1749,7 +1750,7 @@ html[data-theme="light"] .reminder-pill-time {
   border: 1px solid var(--border);
   cursor: grab;
   white-space: nowrap;
-  transition: 0.12s;
+  transition: border-color 0.12s ease, transform 0.12s ease;
 }
 
 .preset-pill:hover {
@@ -2316,7 +2317,7 @@ html[data-theme="light"] .badge-reminder {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .modal-untimed-chip .chip-title {
@@ -2829,7 +2830,7 @@ html[data-theme="light"] .snap-time-popover {
   position: relative;
   display: grid;
   place-items: center;
-  transition: all 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .event-check:hover {
@@ -2945,14 +2946,6 @@ html[data-theme="light"] .snap-time-popover {
 }
 
 @container (max-width: 185px) {
-  .event-block {
-    padding: 4px 7px;
-    gap: 2px;
-  }
-  .event-block.is-compact {
-    padding: 3px 7px;
-    gap: 5px;
-  }
   .event-top-row .badge-src,
   .event-block.is-compact .event-top-row .badge-routine {
     display: none;
@@ -2980,11 +2973,6 @@ html[data-theme="light"] .snap-time-popover {
 }
 
 @container (max-width: 125px) {
-  .event-block {
-    padding: 3px 5px;
-    border-left-width: 3px;
-    border-radius: 7px;
-  }
   .event-top-row {
     gap: 4px;
   }
@@ -5063,7 +5051,7 @@ html[data-theme="light"] .modal-backdrop {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
-  transition: all 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .weekday-chip input:checked + span {
@@ -5168,6 +5156,7 @@ html[data-theme="light"] .modal-backdrop {
   .app-shell {
     height: auto;
     min-height: 100vh;
+    min-height: 100dvh;
     overflow-x: clip;
     padding-bottom: calc(118px + env(safe-area-inset-bottom));
   }
