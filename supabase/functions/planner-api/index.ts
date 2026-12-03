@@ -17,7 +17,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SCHEDULE_TYPES = ['schedule', 'task', 'reminder'] as const
 const SCHEDULE_SOURCES = ['muse', 'app'] as const
 const SCHEDULE_SELECT =
-  'id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, created_at, updated_at'
+  'id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, created_at, updated_at'
 const REALTIME_CHANNEL = 'muse-schedules'
 const REALTIME_EVENT = 'schedules_changed'
 const REALTIME_DDAY_EVENT = 'ddays_changed'
@@ -350,6 +350,7 @@ function toApiSchedule(row: Record<string, unknown>) {
     source: row.source,
     memo: row.memo ?? null,
     template_id: row.template_id ?? null,
+    important: Boolean(row.important),
     created_at: toKstIsoString(row.created_at),
     updated_at: toKstIsoString(row.updated_at),
   }
@@ -380,12 +381,29 @@ function parseTimestamptzField(
   return new Date(ms).toISOString()
 }
 
-async function listBacklog() {
-  const { data, error } = await db()
+function parseImportantQueryParam(url: URL): boolean | null {
+  const importantParam = url.searchParams.get('important')
+  if (importantParam === null || importantParam === '') return null
+  const normalized = importantParam.trim().toLowerCase()
+  if (normalized === 'true') return true
+  if (normalized === 'false') return false
+  throw new ApiError(
+    400,
+    'VALIDATION_ERROR',
+    "important는 'true' 또는 'false'여야 합니다.",
+    { important: "important는 'true' 또는 'false'여야 합니다." },
+  )
+}
+
+async function listBacklog(importantFilter: boolean | null = null) {
+  let query = db()
     .from('schedules')
     .select(SCHEDULE_SELECT)
     .is('date', null)
-    .order('created_at', { ascending: true })
+  if (importantFilter !== null) {
+    query = query.eq('important', importantFilter)
+  }
+  const { data, error } = await query.order('created_at', { ascending: true })
 
   if (error) throw dbError(error)
   return jsonResponse(
@@ -396,8 +414,9 @@ async function listBacklog() {
 
 async function listSchedules(req: Request) {
   const url = new URL(req.url)
+  const importantFilter = parseImportantQueryParam(url)
   if (url.searchParams.get('backlog') === 'true') {
-    return listBacklog()
+    return listBacklog(importantFilter)
   }
   const dateParam = url.searchParams.get('date')
   const fromParam = url.searchParams.get('from')
@@ -449,11 +468,15 @@ async function listSchedules(req: Request) {
       )
     }
 
-    const { data, error } = await db()
+    let rangeQuery = db()
       .from('schedules')
       .select(SCHEDULE_SELECT)
       .gte('date', from)
       .lte('date', to)
+    if (importantFilter !== null) {
+      rangeQuery = rangeQuery.eq('important', importantFilter)
+    }
+    const { data, error } = await rangeQuery
       .order('date', { ascending: true })
       .order('start_at', { ascending: true, nullsFirst: false })
       .order('created_at', { ascending: true })
@@ -485,10 +508,14 @@ async function listSchedules(req: Request) {
     // 루틴 자동 채우기 실패 시에도 기본 조회는 계속 진행
   }
 
-  const { data, error } = await db()
+  let dayQuery = db()
     .from('schedules')
     .select(SCHEDULE_SELECT)
     .eq('date', targetDate)
+  if (importantFilter !== null) {
+    dayQuery = dayQuery.eq('important', importantFilter)
+  }
+  const { data, error } = await dayQuery
     .order('start_at', { ascending: true, nullsFirst: false })
     .order('created_at', { ascending: true })
 
@@ -561,6 +588,11 @@ async function createSchedule(req: Request, forceBacklog = false) {
     fields.done = 'done은 boolean 값이어야 합니다.'
   }
 
+  const importantVal = body.important === undefined ? false : body.important
+  if (typeof importantVal !== 'boolean') {
+    fields.important = 'important는 boolean 값이어야 합니다.'
+  }
+
   let memoVal: string | null = null
   if (body.memo !== undefined && body.memo !== null) {
     if (typeof body.memo !== 'string') {
@@ -591,6 +623,7 @@ async function createSchedule(req: Request, forceBacklog = false) {
       done_at: doneVal ? new Date().toISOString() : null,
       source: sourceVal,
       memo: memoVal,
+      important: importantVal,
     })
     .select(SCHEDULE_SELECT)
     .single()
@@ -706,6 +739,14 @@ async function updateSchedule(req: Request, id: string) {
       fields.memo = 'memo는 문자열이거나 null이어야 합니다.'
     } else {
       updates.memo = body.memo
+    }
+  }
+
+  if ('important' in body) {
+    if (typeof body.important !== 'boolean') {
+      fields.important = 'important는 boolean 값이어야 합니다.'
+    } else {
+      updates.important = body.important
     }
   }
 
@@ -853,7 +894,9 @@ async function handle(req: Request): Promise<Response> {
   }
 
   if (path === '/v1/backlog') {
-    if (method === 'GET') return listBacklog()
+    if (method === 'GET') {
+      return listBacklog(parseImportantQueryParam(new URL(req.url)))
+    }
     if (method === 'POST') return createSchedule(req, true)
   }
 

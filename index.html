@@ -24,7 +24,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
-  <link rel="stylesheet" href="./css/style.css?v=20261203-03" />
+  <link rel="stylesheet" href="./css/style.css?v=20261203-04" />
 </head>
 <body>
   <!-- 로그인 화면 (가계부와 동일 Supabase Auth) -->
@@ -125,6 +125,7 @@
                 <span><i class="cal-dot is-planned"></i>일정</span>
                 <span><i class="cal-dot is-partial"></i>일부완료</span>
                 <span><i class="cal-dot is-all-done"></i>모두완료</span>
+                <span><i class="cal-dot is-important"></i>중요</span>
                 <span><i class="cal-dot is-dday"></i>D-Day</span>
               </div>
             </div>
@@ -650,10 +651,16 @@
             </div>
           </div>
         </div>
-        <label class="checkbox-row-inline">
-          <input id="editDone" type="checkbox" />
-          <span>✅ 완료 처리</span>
-        </label>
+        <div class="event-flags-row">
+          <label class="checkbox-row-inline">
+            <input id="editDone" type="checkbox" />
+            <span>✅ 완료 처리</span>
+          </label>
+          <label class="checkbox-row-inline is-important-flag">
+            <input id="editImportant" type="checkbox" />
+            <span>★ 중요 강조</span>
+          </label>
+        </div>
         <label class="field">
           <span class="memo-label-row">
             <span>메모</span>
@@ -1053,7 +1060,7 @@
         <section class="settings-section" id="settingsVersionSection">
           <div class="settings-section-head">
             <h4>ℹ️ 앱 정보 &amp; 업데이트 내역</h4>
-            <span id="appVersionBadge" class="version-badge">v1.2.0</span>
+            <span id="appVersionBadge" class="version-badge">v1.3.0</span>
           </div>
 
           <details id="changelogDetails" class="version-changelog-details">
@@ -1066,7 +1073,7 @@
 
       <div class="modal-footer settings-modal-footer">
         <div class="settings-footer-meta">
-          <span id="settingsFooterVersion" class="settings-footer-version">v1.2.0</span>
+          <span id="settingsFooterVersion" class="settings-footer-version">v1.3.0</span>
           <span class="api-note">모든 설정은 변경 즉시 자동 저장됩니다.</span>
         </div>
         <div class="footer-right">
@@ -1143,8 +1150,8 @@
   <!-- 토스트 알림 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="./js/api.js?v=20261203-03"></script>
-  <script src="./js/app.js?v=20261203-03"></script>
+  <script src="./js/api.js?v=20261203-04"></script>
+  <script src="./js/app.js?v=20261203-04"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

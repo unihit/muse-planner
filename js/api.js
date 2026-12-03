@@ -27,8 +27,38 @@
   const SUPABASE_DEFAULT_URL = "https://vetwwxmujaiwwwpjurpr.supabase.co";
   const SUPABASE_DEFAULT_ANON_KEY =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZldHd3eG11amFpd3d3cGp1cnByIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMwOTQxNDEsImV4cCI6MjEwODY3MDE0MX0.XYxgyeN-vWZ5MDtJGG4hJaIdNH29L1eFQNnCivoXr6M";
-  const SCHEDULE_COLUMNS =
+  const SCHEDULE_COLUMNS_LEGACY =
     "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, created_at, updated_at";
+  const SCHEDULE_COLUMNS =
+    "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, created_at, updated_at";
+  let importantColumnSupported = true;
+  const IMPORTANT_COLUMN_MIGRATION_ERR =
+    "DB에 important 컬럼이 아직 없습니다. Supabase에서 backend/schedules_important.sql을 먼저 실행해 주세요.";
+
+  function getActiveScheduleColumns() {
+    return importantColumnSupported ? SCHEDULE_COLUMNS : SCHEDULE_COLUMNS_LEGACY;
+  }
+
+  function isMissingImportantColumnError(error) {
+    if (!error) return false;
+    const code = String(error.code || "");
+    const text = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`;
+    if (!/important/i.test(text)) return false;
+    return (
+      code === "42703" ||
+      code === "PGRST204" ||
+      /column|schema cache|does not exist|could not find/i.test(text)
+    );
+  }
+
+  async function runScheduleQueryWithFallback(runFn) {
+    let res = await runFn(getActiveScheduleColumns(), importantColumnSupported);
+    if (res?.error && importantColumnSupported && isMissingImportantColumnError(res.error)) {
+      importantColumnSupported = false;
+      res = await runFn(SCHEDULE_COLUMNS_LEGACY, false);
+    }
+    return res;
+  }
   const DDAY_COLUMNS = "id, title, target_date, icon, memo, created_at, updated_at";
   const DAILY_STATE_COLUMNS = "date, mit, habit_counts, pomodoro, memo, created_at, updated_at";
 
@@ -551,6 +581,7 @@
       done_at: raw.done_at || null,
       memo: raw.memo ?? "",
       template_id: raw.template_id ?? null,
+      important: Boolean(raw.important),
       start_at: isBacklog ? null : raw.start_at || (hasStartAt ? kstMinutesToIso(dateStr, startMin) : null),
       end_at: isBacklog ? null : raw.end_at || (hasEndAt ? kstMinutesToIso(dateStr, endMin) : null),
       hasStartAt,
@@ -1206,6 +1237,7 @@
       password: String(password || "")
     });
     if (error) throw new Error(error.message || "로그인에 실패했습니다.");
+    importantColumnSupported = true;
     appliedRoutineDates.clear();
     lastCloudPushedPrefsSig = "";
     const cur = getSettings();
@@ -1249,12 +1281,14 @@
           // 루틴 적용 실패 시에도 기존 일정 조회는 유지
         }
       }
-      const { data, error } = await sb
-        .from("schedules")
-        .select(SCHEDULE_COLUMNS)
-        .eq("date", dateStr)
-        .order("start_at", { ascending: true, nullsFirst: false })
-        .order("created_at", { ascending: true });
+      const { data, error } = await runScheduleQueryWithFallback((cols) =>
+        sb
+          .from("schedules")
+          .select(cols)
+          .eq("date", dateStr)
+          .order("start_at", { ascending: true, nullsFirst: false })
+          .order("created_at", { ascending: true })
+      );
       if (error) throw new Error(error.message);
       const normalized = sortSchedules(
         (Array.isArray(data) ? data : []).map((r) => normalizeScheduleRecord(r, dateStr))
@@ -1277,16 +1311,18 @@
       const rows = [];
       const pageSize = 1000;
       for (let offset = 0; ; offset += pageSize) {
-        const { data, error } = await sb
-          .from("schedules")
-          .select(SCHEDULE_COLUMNS)
-          .gte("date", fromStr)
-          .lte("date", toStr)
-          .order("date", { ascending: true })
-          .order("start_at", { ascending: true, nullsFirst: false })
-          .order("created_at", { ascending: true })
-          .order("id", { ascending: true })
-          .range(offset, offset + pageSize - 1);
+        const { data, error } = await runScheduleQueryWithFallback((cols) =>
+          sb
+            .from("schedules")
+            .select(cols)
+            .gte("date", fromStr)
+            .lte("date", toStr)
+            .order("date", { ascending: true })
+            .order("start_at", { ascending: true, nullsFirst: false })
+            .order("created_at", { ascending: true })
+            .order("id", { ascending: true })
+            .range(offset, offset + pageSize - 1)
+        );
         if (error) throw new Error(error.message);
         rows.push(...(data || []));
         if (!data || data.length < pageSize) break;
@@ -1309,11 +1345,13 @@
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
-      const { data, error } = await sb
-        .from("schedules")
-        .select(SCHEDULE_COLUMNS)
-        .is("date", null)
-        .order("created_at", { ascending: true });
+      const { data, error } = await runScheduleQueryWithFallback((cols) =>
+        sb
+          .from("schedules")
+          .select(cols)
+          .is("date", null)
+          .order("created_at", { ascending: true })
+      );
       if (error) throw new Error(error.message);
       const normalized = sortSchedules(
         (Array.isArray(data) ? data : []).map((r) => normalizeScheduleRecord(r, null))
@@ -1367,6 +1405,9 @@
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
+      if (!importantColumnSupported && payload?.important) {
+        throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
+      }
       const insertRow = {
         date: targetDate,
         start_at: isBacklog ? null : payload.start_at ?? null,
@@ -1381,11 +1422,13 @@
       if (payload?.template_id !== undefined) {
         insertRow.template_id = payload.template_id ?? null;
       }
-      const { data, error } = await sb
-        .from("schedules")
-        .insert(insertRow)
-        .select(SCHEDULE_COLUMNS)
-        .single();
+      const { data, error } = await runScheduleQueryWithFallback((cols, useImportant) => {
+        if (!useImportant && payload?.important) {
+          throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
+        }
+        const row = useImportant ? { ...insertRow, important: Boolean(payload?.important) } : insertRow;
+        return sb.from("schedules").insert(row).select(cols).single();
+      });
       if (error) throw new Error(error.message);
       const normalized = normalizeScheduleRecord(data, targetDate);
       syncCacheForRecord(normalized, targetDate);
@@ -1401,6 +1444,7 @@
         end_at: isBacklog ? null : payload.end_at ?? null,
         done: Boolean(payload.done),
         done_at: payload.done ? new Date().toISOString() : null,
+        important: Boolean(payload?.important),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       },
@@ -1428,7 +1472,8 @@
     "done_at",
     "source",
     "memo",
-    "template_id"
+    "template_id",
+    "important"
   ]);
 
   async function patchSchedule(id, patch, dateHint) {
@@ -1449,12 +1494,21 @@
       if ("done" in updates && !("done_at" in updates)) {
         updates.done_at = updates.done ? new Date().toISOString() : null;
       }
-      const { data, error } = await sb
-        .from("schedules")
-        .update(updates)
-        .eq("id", id)
-        .select(SCHEDULE_COLUMNS)
-        .single();
+      const wantsImportant = "important" in updates;
+      const requestedImportant = Boolean(updates.important);
+      const hasOtherUpdates = Object.keys(updates).some((k) => k !== "important");
+      if (!importantColumnSupported && wantsImportant && (requestedImportant || !hasOtherUpdates)) {
+        throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
+      }
+      const { data, error } = await runScheduleQueryWithFallback((cols, useImportant) => {
+        if (!useImportant && wantsImportant && (requestedImportant || !hasOtherUpdates)) {
+          throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
+        }
+        const payloadToSend = useImportant
+          ? updates
+          : Object.fromEntries(Object.entries(updates).filter(([k]) => k !== "important"));
+        return sb.from("schedules").update(payloadToSend).eq("id", id).select(cols).single();
+      });
       if (error) throw new Error(error.message);
       const normalized = normalizeScheduleRecord(data, "date" in updates ? updates.date : dateHint);
       syncCacheForRecord(normalized, dateHint);
@@ -1479,6 +1533,7 @@
       source: patch.source ?? prev.source,
       memo: "memo" in patch ? patch.memo : prev.memo,
       template_id: "template_id" in patch ? patch.template_id : prev.template_id,
+      important: "important" in patch ? Boolean(patch.important) : Boolean(prev.important),
       start_at: nextIsBacklog ? null : "start_at" in patch ? patch.start_at : prev.start_at,
       end_at: nextIsBacklog ? null : "end_at" in patch ? patch.end_at : prev.end_at,
       done: "done" in patch ? patch.done : prev.done,

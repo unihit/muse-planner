@@ -1695,3 +1695,50 @@ main {
     font-size: 9.5px;
   }
 }
+
+/* Important item emphasis in monthly report */
+.day-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 4px;
+}
+
+.day-imp {
+  color: var(--purple-ink);
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 800;
+  flex: none;
+}
+
+.imp-mark {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--purple) 18%, transparent);
+  color: var(--purple-ink);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  flex: none;
+}
+
+.item-list li.is-important {
+  border-left: 3px solid var(--purple);
+  padding-left: 9px;
+  background: color-mix(in srgb, var(--purple) 6%, transparent);
+}
+
+.item-list li.is-important .item-title {
+  font-weight: 620;
+}
+
+.overdue-list li.is-important a {
+  border-left: 3px solid var(--purple);
+  background: color-mix(in srgb, var(--purple) 8%, var(--surface-2));
+}

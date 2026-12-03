@@ -440,11 +440,17 @@
     const detailNodes = [];
     rows.forEach((item) => {
       const li = document.createElement('li');
+      if (item.important) li.classList.add('is-important');
       li.append(text('span', skipped(item) ? '↷' : eligible(item) ? item.done ? '✓' : '○' : item.type === 'reminder' ? '♧' : '—', eligible(item) && item.done ? 'done-mark' : 'type-mark'));
+      if (item.important) {
+        const star = text('span', '★', 'imp-mark');
+        star.title = '중요 일정';
+        li.append(star);
+      }
       li.append(text('span', item.title, 'item-title'));
       const time = item.hasStartAt ? api.minutesToHhmm(item.startMin) + (item.hasEndAt ? `–${api.minutesToHhmm(item.endMin)}` : '') : '시간 미정';
       li.append(text('span', time, 'item-time'));
-      li.setAttribute('aria-label', `${item.title}, ${time}, ${skipped(item) ? '건너뜀' : eligible(item) ? item.done ? '완료' : '미완료' : '완료 추적 제외'}`);
+      li.setAttribute('aria-label', `${item.important ? '중요, ' : ''}${item.title}, ${time}, ${skipped(item) ? '건너뜀' : eligible(item) ? item.done ? '완료' : '미완료' : '완료 추적 제외'}`);
       if (skipped(item)) {
         const note = text('div', String(item.memo).split('\n')[0], 'skip-note');
         li.append(note, actionButton('미완료로 되돌리기', () => openAction(item, 'restore')));
@@ -495,12 +501,21 @@
       const date = `${month}-${String(day).padStart(2, '0')}`;
       const rows = byDate.get(date) || [];
       const stat = statistics(rows);
+      const hasImportant = rows.some((r) => r.important && !skipped(r));
       const dow = (offset + day - 1) % 7;
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = `${dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''} ${date > today ? 'future' : ''} ${date === today ? 'today' : ''} ${rows.length ? 'has-items' : 'is-empty'}`;
+      button.className = `${dow === 0 ? 'sun' : dow === 6 ? 'sat' : ''} ${date > today ? 'future' : ''} ${date === today ? 'today' : ''} ${rows.length ? 'has-items' : 'is-empty'} ${hasImportant ? 'has-important' : ''}`.trim();
       button.dataset.date = date;
-      button.append(text('span', day, 'day-number'));
+      const dayNumWrap = text('span', '', 'day-top-row');
+      dayNumWrap.append(text('span', day, 'day-number'));
+      if (hasImportant) {
+        const star = text('span', '★', 'day-imp');
+        star.title = '중요 일정 포함';
+        star.setAttribute('aria-hidden', 'true');
+        dayNumWrap.append(star);
+      }
+      button.append(dayNumWrap);
       const ratio = date > today ? rows.length ? `예정 ${rows.length}` : '—' : stat.total ? `${stat.done}/${stat.total}` : rows.length ? '대상 없음' : '—';
       const ratioEl = text('span', ratio, 'day-ratio');
       if (stat.skipped) {
@@ -516,7 +531,7 @@
         fill.style.background = stat.rate === 100 ? 'var(--green)' : stat.rate >= 60 ? '#14b8a6' : 'var(--amber)';
         bar.append(fill);button.append(bar);
       }
-      button.setAttribute('aria-label', `${date}, ${date > today ? `예정 ${rows.length}개` : stat.total ? `${stat.total}개 중 ${stat.done}개 완료` : '완료 대상 없음'}`);
+      button.setAttribute('aria-label', `${date}, ${hasImportant ? '중요 일정 포함, ' : ''}${date > today ? `예정 ${rows.length}개` : stat.total ? `${stat.total}개 중 ${stat.done}개 완료` : '완료 대상 없음'}`);
       if (date === today) button.setAttribute('aria-current', 'date');
       button.addEventListener('click', () => selectDay(date, rows));
       calendarNodes.push(button);
@@ -570,12 +585,20 @@
     $('overdueSummary').textContent = overdue.length ? `총 ${overdue.length}개 · 미루거나 건너뛰어 정리할 수 있습니다.` : '지난 날짜에 남아 있는 완료 대상이 없습니다.';
     const overdueNodes = [];
     overdue.forEach((item) => {
-      const li = document.createElement('li');const link = document.createElement('a');
+      const li = document.createElement('li');
+      if (item.important) li.classList.add('is-important');
+      const link = document.createElement('a');
       link.href = `./index.html?date=${item.date}`;
-      link.append(text('span', item.date.slice(5).replace('-', '.'), 'date-chip'), text('span', item.title, 'item-title'), text('span', '→', 'arrow'));
+      link.append(text('span', item.date.slice(5).replace('-', '.'), 'date-chip'));
+      if (item.important) {
+        const star = text('span', '★', 'imp-mark');
+        star.title = '중요 일정';
+        link.append(star);
+      }
+      link.append(text('span', item.title, 'item-title'), text('span', '→', 'arrow'));
       const actions = text('div', '', 'report-actions');
       actions.append(actionButton('다른 날로 미루기', () => openAction(item, 'move')), actionButton('건너뛰기', () => openAction(item, 'skip')));
-      link.setAttribute('aria-label', `${item.date} ${item.title}, 플래너 열기`);
+      link.setAttribute('aria-label', `${item.date} ${item.important ? '중요 ' : ''}${item.title}, 플래너 열기`);
       li.append(link, actions);
       overdueNodes.push(li);
     });

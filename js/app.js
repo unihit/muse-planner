@@ -10,8 +10,17 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.2.0";
+  const APP_VERSION = "v1.3.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.3.0",
+      date: "2026-12-03",
+      items: [
+        "중요 일정(★) 강조 표시 및 원클릭 토글(타임라인·좌측 도크·일정 편집 모달·달력 도트·검색·월간 리포트) 추가",
+        "반복 루틴(🔁) 타임라인·도크 톤 다운으로 비정기·중요 일정 시각 위계 강화",
+        "우측 핵심 Top 3(MIT) 연결 일정에 타임라인·도크 🎯 TOP 1~3 강조 배지 자동 연동"
+      ]
+    },
     {
       version: "v1.2.0",
       date: "2026-12-03",
@@ -322,6 +331,7 @@
     snapPopoverCloseBtn: document.getElementById("snapPopoverCloseBtn"),
     snapHourGrid: document.getElementById("snapHourGrid"),
     editDone: document.getElementById("editDone"),
+    editImportant: document.getElementById("editImportant"),
     editMemo: document.getElementById("editMemo"),
     editMemoLinkPreview: document.getElementById("editMemoLinkPreview"),
     modalSkipStatusBanner: document.getElementById("modalSkipStatusBanner"),
@@ -1009,7 +1019,9 @@
       dotsSpan.setAttribute("aria-hidden", "true");
 
       let scheduleStatusLabel = "";
+      let importantCount = 0;
       if (dayItems.length > 0) {
+        importantCount = dayItems.filter((s) => s.important && !PlannerAPI.isScheduleSkipped(s)).length;
         const stats = PlannerAPI.computeCompletionStats(dayItems, prefs);
         let dotCls = "is-skipped-only";
         if (stats.total > 0 && stats.done === stats.total) {
@@ -1028,6 +1040,11 @@
         dot.className = `cal-dot ${dotCls}`;
         dotsSpan.appendChild(dot);
       }
+      if (importantCount > 0) {
+        const impDot = document.createElement("i");
+        impDot.className = "cal-dot is-important";
+        dotsSpan.appendChild(impDot);
+      }
       if (dayDdays.length > 0) {
         const ddayDot = document.createElement("i");
         ddayDot.className = "cal-dot is-dday";
@@ -1038,6 +1055,7 @@
       const titleParts = [`${cellStr} (${CAL_WEEKDAY_LABELS[cDow]})`];
       if (holidayName) titleParts.push(holidayName);
       if (scheduleStatusLabel) titleParts.push(scheduleStatusLabel);
+      if (importantCount > 0) titleParts.push(`중요 ${importantCount}개`);
       if (dayDdays.length > 0) {
         titleParts.push(`D-Day: ${dayDdays.map((d) => d.title).join(", ")}`);
       }
@@ -1557,6 +1575,10 @@
     if (el.dailyMemo && document.activeElement !== el.dailyMemo) {
       el.dailyMemo.value = widgetsState.memo || "";
     }
+    if (el.eventsLayer) {
+      renderLeftPanel();
+      renderEvents();
+    }
   }
 
   function applyIncomingDailyWidgetState(dateStr, incomingRaw, options = {}) {
@@ -1732,7 +1754,7 @@
 
   function getScheduleSignature(list) {
     return (list || [])
-      .map((s) => `${s.id}|${s.updated_at || ""}|${s.done ? 1 : 0}|${s.start_at || ""}|${s.end_at || ""}|${s.title}|${s.type}|${s.memo || ""}`)
+      .map((s) => `${s.id}|${s.updated_at || ""}|${s.done ? 1 : 0}|${s.important ? 1 : 0}|${s.start_at || ""}|${s.end_at || ""}|${s.title}|${s.type}|${s.memo || ""}`)
       .join("\n");
   }
 
@@ -1745,6 +1767,7 @@
       (a.start_at || null) === (b.start_at || null) &&
       (a.end_at || null) === (b.end_at || null) &&
       Boolean(a.done) === Boolean(b.done) &&
+      Boolean(a.important) === Boolean(b.important) &&
       String(a.memo || "") === String(b.memo || "") &&
       (a.template_id || null) === (b.template_id || null)
     );
@@ -2542,6 +2565,102 @@
     }
   }
 
+  function getMitRankMap() {
+    const map = new Map();
+    const list = Array.isArray(widgetsState?.mitList) ? widgetsState.mitList : [];
+    list.forEach((slot, idx) => {
+      if (slot && slot.scheduleId && String(slot.text || "").trim() && !map.has(slot.scheduleId)) {
+        map.set(slot.scheduleId, idx + 1);
+      }
+    });
+    return map;
+  }
+
+  function getHierarchyMeta(item, mitRankMap, allowMit = true) {
+    const isImportant = Boolean(item?.important);
+    const mitRank = allowMit && mitRankMap ? mitRankMap.get(item.id) || 0 : 0;
+    const isRoutineSubtle = Boolean(item?.template_id) && !isImportant && !mitRank;
+    const importantBadge = isImportant
+      ? `<span class="badge-important" title="중요 일정">★</span>`
+      : "";
+    const mitBadge = mitRank
+      ? `<span class="badge-mit" title="오늘의 핵심 Top ${mitRank}">🎯 TOP ${mitRank}</span>`
+      : "";
+    return {
+      isImportant,
+      mitRank,
+      isRoutineSubtle,
+      importantBadge,
+      mitBadge,
+      classSuffix: [
+        isImportant ? "is-important" : "",
+        mitRank ? "is-mit" : "",
+        isRoutineSubtle ? "is-routine" : ""
+      ]
+        .filter(Boolean)
+        .join(" ")
+    };
+  }
+
+  async function toggleScheduleImportant(id, nextImportant, options = {}) {
+    const { recordUndo = true } = options;
+    const dayIdx = schedules.findIndex((s) => s.id === id);
+    const isBacklog = dayIdx === -1;
+    const idx = isBacklog ? backlogItems.findIndex((b) => b.id === id) : dayIdx;
+    if (idx === -1) return;
+
+    const prev = { ...(isBacklog ? backlogItems[idx] : schedules[idx]) };
+    const targetVal = typeof nextImportant === "boolean" ? nextImportant : !Boolean(prev.important);
+    const targetDate = isBacklog ? null : (prev.date ?? currentDate);
+    recordLocalMutation(id);
+
+    const applyRecordToView = (record) => {
+      if (isBacklog) {
+        const curIdx = backlogItems.findIndex((b) => b.id === id);
+        if (curIdx !== -1) backlogItems[curIdx] = record;
+        syncSwrCacheIfCurrent(null, backlogItems);
+        renderAll();
+      } else if (targetDate === currentDate) {
+        const curIdx = schedules.findIndex((s) => s.id === id);
+        if (curIdx !== -1) schedules[curIdx] = record;
+        syncSwrCacheIfCurrent(targetDate, schedules);
+        renderAll();
+      } else if (PlannerAPI.getSettings().mode === "supabase") {
+        PlannerAPI.syncCacheForRecord(record, targetDate);
+      }
+    };
+
+    applyRecordToView({
+      ...prev,
+      important: targetVal,
+      updated_at: new Date().toISOString()
+    });
+
+    try {
+      const updated = await PlannerAPI.patchSchedule(id, { important: targetVal }, targetDate);
+      if (updated) {
+        recordLocalMutation(id);
+        applyRecordToView(updated);
+      }
+      if (targetDate) invalidateCalendarMonthCache(targetDate);
+      invalidateSearchIndexCache();
+      markSyncedNow();
+      if (recordUndo) {
+        const undoEntry = pushUndoAction(`'${prev.title}' 중요 표시`, async () => {
+          await toggleScheduleImportant(id, Boolean(prev.important), { recordUndo: false });
+        });
+        showUndoToast(
+          targetVal ? `'${prev.title}' 중요 표시됨` : `'${prev.title}' 중요 표시 해제`,
+          targetVal ? "★" : "☆",
+          undoEntry
+        );
+      }
+    } catch (err) {
+      applyRecordToView(prev);
+      showToast(`중요 상태 저장 실패: ${err.message}`, "⚠️");
+    }
+  }
+
   async function deleteScheduleById(id, options = {}) {
     const { recordUndo = true, targetDate } = options;
     const removedDay = schedules.find((s) => s.id === id);
@@ -2751,6 +2870,7 @@
       title: item.title,
       type: item.type || "schedule",
       done: false,
+      important: Boolean(item.important),
       source: "app",
       memo: PlannerAPI.clearSkipMemo(item.memo || ""),
       template_id: null
@@ -3323,11 +3443,24 @@
     });
   }
 
+  function getDockImpBtnHtml(isImportant) {
+    const label = isImportant ? "중요 해제" : "중요 표시";
+    return `<button type="button" class="mini-btn imp-btn ${isImportant ? "is-important-active" : ""}" title="${label}" aria-label="${label}">${isImportant ? "★" : "☆"}</button>`;
+  }
+
+  function bindDockImpBtn(card, itemId) {
+    card.querySelector(".imp-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleScheduleImportant(itemId);
+    });
+  }
+
   function renderLeftPanel() {
     const sortDoneBottom = (arr) => [
       ...arr.filter((s) => !isEffectiveDone(s)),
       ...arr.filter((s) => isEffectiveDone(s))
     ];
+    const mitRankMap = getMitRankMap();
 
     const untimed = sortDoneBottom(schedules.filter((s) => !s.hasStartAt));
     const reminders = sortDoneBottom(schedules.filter((s) => s.type === "reminder"));
@@ -3346,7 +3479,7 @@
       untimed
         .map(
           (s) =>
-            `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
+            `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.important ? 1 : 0}:${mitRankMap.get(s.id) || 0}:${s.template_id ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
         )
         .join("|");
     if (el.untimedList.dataset.renderKey !== untimedKey) {
@@ -3363,8 +3496,9 @@
           const itemDone = isEffectiveDone(item);
           const isSkipped = PlannerAPI.isScheduleSkipped(item);
           const linkUrl = getItemLinkUrl(item);
+          const hMeta = getHierarchyMeta(item, mitRankMap);
           const card = document.createElement("div");
-          card.className = `dock-card ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
+          card.className = `dock-card ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""} ${hMeta.classSuffix}`.replace(/\s+/g, " ").trim();
           card.dataset.id = item.id;
           card.dataset.type = item.type;
           card.draggable = true;
@@ -3372,12 +3506,13 @@
           card.innerHTML = `
             <div class="dock-card-top">
               ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-              <div class="dock-card-title" title="클릭하여 편집">${isSkipped ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
+              <div class="dock-card-title" title="클릭하여 편집">${isSkipped ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
             </div>
             <div class="dock-card-meta">
-              <span>${TYPE_META[item.type]?.label || "일정"}</span>
+              <span>${TYPE_META[item.type]?.label || "일정"}${hMeta.mitBadge ? ` ${hMeta.mitBadge}` : ""}</span>
               <div class="dock-card-actions">
                 ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
+                ${getDockImpBtnHtml(hMeta.isImportant)}
                 <button type="button" class="mini-btn place-btn" title="빈 시간에 배치">+ 배치</button>
                 <button type="button" class="mini-btn skip-btn ${isSkipped ? "is-skipped-active" : ""}" title="${isSkipped ? "건너뜀 복원" : "건너뛰기"}" aria-label="${isSkipped ? "건너뜀 복원" : "건너뛰기"}">${isSkipped ? "↩" : "↷"}</button>
                 <button type="button" class="mini-btn postpone-btn" title="내일로 미루기 (+1일)">+1일</button>
@@ -3391,6 +3526,8 @@
           card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
             e.stopPropagation();
           });
+
+          bindDockImpBtn(card, item.id);
 
           card.querySelector(".event-check")?.addEventListener("change", (e) => {
             toggleScheduleDone(item.id, e.target.checked);
@@ -3481,7 +3618,7 @@
           placedFiltered
             .map(
               (s) =>
-                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
+                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.important ? 1 : 0}:${mitRankMap.get(s.id) || 0}:${s.template_id ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
             )
             .join("|");
         if (el.placedList.dataset.renderKey !== placedKey) {
@@ -3502,8 +3639,9 @@
               const itemDone = isEffectiveDone(item);
               const isSkipped = PlannerAPI.isScheduleSkipped(item);
               const linkUrl = getItemLinkUrl(item);
+              const hMeta = getHierarchyMeta(item, mitRankMap);
               const card = document.createElement("div");
-              card.className = `dock-card is-placed ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
+              card.className = `dock-card is-placed ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""} ${hMeta.classSuffix}`.replace(/\s+/g, " ").trim();
               card.dataset.id = item.id;
               card.dataset.type = item.type;
               card.draggable = true;
@@ -3516,12 +3654,13 @@
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
-                  <span><span class="placed-time-badge">${escapeHtml(timeLabel)}</span> · ${TYPE_META[item.type]?.label || "일정"}</span>
+                  <span><span class="placed-time-badge">${escapeHtml(timeLabel)}</span> · ${TYPE_META[item.type]?.label || "일정"}${hMeta.mitBadge ? ` ${hMeta.mitBadge}` : ""}</span>
                   <div class="dock-card-actions">
                     ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
+                    ${getDockImpBtnHtml(hMeta.isImportant)}
                     <button type="button" class="mini-btn jump-btn" title="타임라인에서 보기">📍</button>
                     <button type="button" class="mini-btn unplace-btn" title="미배치 목록으로 옮기기">↩️</button>
                   </div>
@@ -3531,6 +3670,8 @@
               card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
                 e.stopPropagation();
               });
+
+              bindDockImpBtn(card, item.id);
 
               card.querySelector(".event-check")?.addEventListener("change", (e) => {
                 toggleScheduleDone(item.id, e.target.checked);
@@ -3603,7 +3744,7 @@
         const backlogKey = backlogSorted
           .map(
             (s) =>
-              `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
+              `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.important ? 1 : 0}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
           )
           .join("|");
         if (el.backlogList.dataset.renderKey !== backlogKey) {
@@ -3620,8 +3761,9 @@
               const itemDone = isEffectiveDone(item);
               const isSkipped = PlannerAPI.isScheduleSkipped(item);
               const linkUrl = getItemLinkUrl(item);
+              const hMeta = getHierarchyMeta(item, null, false);
               const card = document.createElement("div");
-              card.className = `dock-card is-backlog ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
+              card.className = `dock-card is-backlog ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""} ${hMeta.classSuffix}`.replace(/\s+/g, " ").trim();
               card.dataset.id = item.id;
               card.dataset.type = item.type;
               card.draggable = true;
@@ -3629,12 +3771,13 @@
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
                   <span>${TYPE_META[item.type]?.label || "할 일"}</span>
                   <div class="dock-card-actions">
                     ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
+                    ${getDockImpBtnHtml(hMeta.isImportant)}
                     <button type="button" class="mini-btn to-today-btn" title="오늘 미배치 목록으로 옮기기">📌 오늘</button>
                     <button type="button" class="mini-btn del del-btn" title="삭제">✕</button>
                   </div>
@@ -3644,6 +3787,8 @@
               card.querySelector(".memo-link-btn")?.addEventListener("click", (e) => {
                 e.stopPropagation();
               });
+
+              bindDockImpBtn(card, item.id);
 
               card.querySelector(".event-check")?.addEventListener("change", (e) => {
                 toggleScheduleDone(item.id, e.target.checked);
@@ -3703,7 +3848,7 @@
       reminders
         .map(
           (s) =>
-            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}:${getItemLinkUrl(s) || ""}`
+            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.important ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}:${getItemLinkUrl(s) || ""}`
         )
         .join("|");
     if (el.reminderHighlightList.dataset.renderKey !== remindersKey) {
@@ -3718,10 +3863,11 @@
         for (const rem of reminders) {
           const linkUrl = getItemLinkUrl(rem);
           const card = document.createElement("div");
-          card.className = `reminder-pill-card ${rem.done ? "is-done" : ""}`;
+          card.className = `reminder-pill-card ${rem.done ? "is-done" : ""} ${rem.important ? "is-important" : ""}`.trim();
           card.dataset.id = rem.id;
           card.innerHTML = `
             <span class="reminder-pill-time">${rem.hasStartAt ? minToTimeStr(rem.startMin) : "미정"}</span>
+            ${rem.important ? `<span class="reminder-pill-star" title="중요 알림">★</span>` : ""}
             <span class="reminder-pill-title" title="${escapeAttr(rem.title)}">${escapeHtml(rem.title)}</span>
             ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
           `;
@@ -3839,6 +3985,7 @@
       .sort((a, b) => a.startMin - b.startMin);
 
     const cols = computeEventColumns(blockEvents);
+    const mitRankMap = getMitRankMap();
     const eventsFrag = document.createDocumentFragment();
 
     for (const ev of blockEvents) {
@@ -3875,6 +4022,7 @@
       const checkable = isItemCheckable(ev);
       const isDone = isEffectiveDone(ev);
       const isSkipped = PlannerAPI.isScheduleSkipped(ev);
+      const hMeta = getHierarchyMeta(ev, mitRankMap);
       block.className = [
         "event-block",
         `type-${ev.type}`,
@@ -3887,6 +4035,9 @@
         isPast ? "is-past" : "",
         isDone ? "is-done" : "",
         isSkipped ? "is-skipped" : "",
+        hMeta.isImportant ? "is-important" : "",
+        hMeta.mitRank ? "is-mit" : "",
+        hMeta.isRoutineSubtle ? "is-routine" : "",
         ev.id === selectedEventId ? "is-selected" : "",
         isFilteredOut ? "is-filtered-out" : ""
       ]
@@ -3923,6 +4074,8 @@
           <span class="event-title">${PlannerAPI.isScheduleSkipped(ev) ? "↷ 건너뜀 · " : ""}${escapeHtml(ev.title)}</span>
           <div class="event-badges">
             ${isNow ? `<span class="badge-now">NOW</span>` : ""}
+            ${hMeta.mitBadge}
+            ${hMeta.importantBadge}
             ${routineBadge}
             ${linkBadge}
             ${reminderBadge}
@@ -3940,12 +4093,13 @@
           <div class="event-quick-info">
             <div class="event-quick-title-row">
               <span class="event-quick-title">${PlannerAPI.isScheduleSkipped(ev) ? "↷ 건너뜀 · " : ""}${escapeHtml(ev.title)}</span>
-              <div class="event-quick-badges">${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
+              <div class="event-quick-badges">${hMeta.mitBadge}${hMeta.importantBadge}${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
             </div>
             <div class="event-quick-time">${escapeHtml(timeText)}</div>
           </div>
           <div class="event-quick-btns">
             ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="q-btn q-icon q-link" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
+            <button type="button" class="q-btn q-icon ${hMeta.isImportant ? "is-important-active" : ""}" data-act="toggleImportant" title="${hMeta.isImportant ? "중요 해제" : "중요 표시"}" aria-label="${hMeta.isImportant ? "중요 해제" : "중요 표시"}">${hMeta.isImportant ? "★" : "☆"}</button>
             <button type="button" class="q-btn" data-act="minus15" title="15분 줄이기">-15m</button>
             <button type="button" class="q-btn" data-act="plus15" title="15분 늘리기">+15m</button>
             <button type="button" class="q-btn q-icon ${isSkipped ? "is-skipped-active" : ""}" data-act="skip" title="${isSkipped ? "건너뜀 복원" : "건너뛰기"}" aria-label="${isSkipped ? "건너뜀 복원" : "건너뛰기"}">${isSkipped ? "↩" : "↷"}</button>
@@ -4015,6 +4169,7 @@
       isNow ? "is-now" : "",
       isPast ? "is-past" : "",
       ev.done ? "is-done" : "",
+      ev.important ? "is-important" : "",
       isFilteredOut ? "is-filtered-out" : ""
     ]
       .filter(Boolean)
@@ -4028,6 +4183,7 @@
       pill.style.setProperty("--stagger-col", String(staggerCol));
     }
     pill.innerHTML = `
+      ${ev.important ? `<span class="reminder-marker-star" title="중요 알림">★</span>` : ""}
       <span class="reminder-marker-icon" aria-hidden="true">🔔</span>
       <span class="reminder-marker-time">${minToTimeStr(ev.startMin)}</span>
       <span class="reminder-marker-title">${escapeHtml(ev.title)}</span>
@@ -4126,6 +4282,10 @@
 
     if (action === "edit") {
       openEventModal(eventId);
+      return;
+    }
+    if (action === "toggleImportant") {
+      await toggleScheduleImportant(eventId);
       return;
     }
     if (action === "skip") {
@@ -5759,7 +5919,7 @@
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "mit-quick-chip";
-      chip.textContent = `+ ${item.title}`;
+      chip.textContent = `+ ${item.important ? "★ " : ""}${item.title}`;
       chip.title = item.title;
       chip.addEventListener("click", () => {
         const emptySlot = list.find((s) => !s.text.trim());
@@ -5775,6 +5935,8 @@
           mitQuickPickOpen = false;
         }
         renderMitWidget(true);
+        renderLeftPanel();
+        renderEvents();
       });
       el.mitQuickPickTray.appendChild(chip);
     }
@@ -5869,6 +6031,8 @@
         }
         persistDailyWidgetsState(currentDate, widgetsState);
         renderMitWidget(true);
+        renderLeftPanel();
+        renderEvents();
       });
 
       if (linkedBtn && linked) {
@@ -5885,6 +6049,8 @@
           slot.scheduleId = null;
           persistDailyWidgetsState(currentDate, widgetsState);
           renderMitWidget(true);
+          renderLeftPanel();
+          renderEvents();
         });
       }
 
@@ -6453,6 +6619,7 @@
     el.editHasEndCheck.checked = true;
     el.editEnd.value = minToTimeStr(Math.min(1439, endMin));
     el.editDone.checked = false;
+    if (el.editImportant) el.editImportant.checked = false;
     el.editMemo.value = "";
     updateEditMemoLinkPreview();
     el.modalSkipStatusBanner?.classList.add("hidden");
@@ -6490,6 +6657,7 @@
         ? minToTimeStr(Math.min(1439, ev.endMin))
         : "";
     el.editDone.checked = ev.done;
+    if (el.editImportant) el.editImportant.checked = Boolean(ev.important);
     el.editMemo.value = ev.memo || "";
     updateEditMemoLinkPreview();
     const isSkipped = PlannerAPI.isScheduleSkipped(ev);
@@ -7111,6 +7279,7 @@
         id: `sch-${item.id}`,
         icon: TYPE_META[item.type]?.icon || "📅",
         title: item.title,
+        important: Boolean(item.important),
         sub: `${item.date} · ${item.hasStartAt ? formatEventTimeShort(item) : "시간 미정"}${
           PlannerAPI.isScheduleSkipped(item) ? " · 건너뜀" : item.done ? " · 완료" : ""
         }`,
@@ -7154,7 +7323,7 @@
       .map((item) => {
         const titleLower = String(item.title || "").toLowerCase();
         const memoLower = String(item.memo || "").toLowerCase();
-        const combined = `${titleLower} ${memoLower} ${item.date || ""}`;
+        const combined = `${titleLower} ${memoLower} ${item.date || ""} ${item.important ? "중요 ★" : ""}`;
         if (!matchesAllTokens(combined)) return null;
         const titleMatchScore = tokens.every((tk) => titleLower.includes(tk)) ? 0 : 1;
         const dateDist = item.date ? Math.abs(parseUtcMidnight(item.date) - curUtc) : 999999999;
@@ -7172,6 +7341,7 @@
         id: `sch-${item.id}`,
         icon: TYPE_META[item.type]?.icon || "📅",
         title: item.title,
+        important: Boolean(item.important),
         sub: `${item.date} · ${item.hasStartAt ? formatEventTimeShort(item) : "시간 미정"}${
           PlannerAPI.isScheduleSkipped(item) ? " · 건너뜀" : item.done ? " · 완료" : ""
         }${item.memo ? ` · ${String(item.memo).replace(/\s+/g, " ").slice(0, 48)}` : ""}`,
@@ -7181,7 +7351,7 @@
 
     const matchedBacklog = allBacklog
       .filter((item) => {
-        const combined = `${item.title || ""} ${item.memo || ""}`.toLowerCase();
+        const combined = `${item.title || ""} ${item.memo || ""} ${item.important ? "중요 ★" : ""}`.toLowerCase();
         return matchesAllTokens(combined);
       })
       .slice(0, 10)
@@ -7190,6 +7360,7 @@
         id: `bl-${item.id}`,
         icon: "📦",
         title: item.title,
+        important: Boolean(item.important),
         sub: item.memo ? String(item.memo).replace(/\s+/g, " ").slice(0, 60) : "나중에 할 일(백로그)",
         badge: "백로그",
         item
@@ -7268,7 +7439,7 @@
           <div class="cmd-palette-item-main">
             <span class="cmd-palette-item-icon">${escapeHtml(entry.icon || "🔎")}</span>
             <div class="cmd-palette-item-text">
-              <div class="cmd-palette-item-title">${highlightSearchMatch(entry.title, tokens)}</div>
+              <div class="cmd-palette-item-title">${entry.important ? `<span class="cmd-palette-imp-badge" title="중요 일정">★</span>` : ""}${highlightSearchMatch(entry.title, tokens)}</div>
               <div class="cmd-palette-item-sub">${highlightSearchMatch(entry.sub, tokens)}</div>
             </div>
           </div>
@@ -8346,6 +8517,7 @@
         start_at: startAt,
         end_at: endAt,
         done: doneVal,
+        important: Boolean(el.editImportant?.checked),
         memo: memoVal
       };
 
@@ -8378,6 +8550,7 @@
               start_at: prevEv.start_at,
               end_at: prevEv.end_at,
               done: prevEv.done,
+              important: Boolean(prevEv.important),
               memo: prevEv.memo || ""
             };
             editUndoEntry = pushUndoAction(`'${prevEv.title}' 수정`, async () => {
