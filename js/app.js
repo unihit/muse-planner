@@ -10,8 +10,18 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.0.0";
+  const APP_VERSION = "v1.0.1";
   const APP_CHANGELOG = [
+    {
+      version: "v1.0.1",
+      date: "2026-12-02",
+      items: [
+        "타임라인 드래그·더블클릭·새벽 경계 구간 렌더링 및 시간 미정 이동 버그 수정",
+        "집중 타이머(뽀모도로)·위젯 순서·실시간 동기화·메모 저장 성능 최적화",
+        "건너뜀 일정 집계·알림 처리, 유튜브 URL 보안 검증 및 오프라인 캐시 안정화",
+        "월간 리포트 날짜 이동·대체공휴일(한국 음력 기준) 계산 및 접근성 개선"
+      ]
+    },
     {
       version: "v1.0.0",
       date: "2026-12-01",
@@ -71,6 +81,7 @@
     endAtMs: null,
     timerId: null,
     targetScheduleId: "",
+    targetScheduleTitle: "",
     targetManualEmpty: false
   };
   let mitQuickPickOpen = false;
@@ -86,6 +97,7 @@
   let islandCollapseTimer = null;
   const ISLAND_AUTO_COLLAPSE_MS = 5000;
   let lastNowRenderMin = -1;
+  let lastMinuteSweepMin = -1;
   let selectedNowEventId = null;
   let lastActiveIdsKey = "";
   let isBackgroundSyncing = false;
@@ -96,12 +108,19 @@
   let loadRequestToken = 0;
   let backlogLoadToken = 0;
   let undoStack = [];
+  let isUndoing = false;
   let realtimeClient = null;
   let realtimeChannel = null;
   let realtimeBroadcastChannel = null;
   let realtimeConnected = false;
   let realtimeConfigKey = "";
   let realtimeConnecting = false;
+  let realtimeConnGen = 0;
+  let realtimeReconnectQueued = false;
+  let authListenerBound = false;
+  let memoSaveTimer = null;
+  let memoSavePendingDate = null;
+  let carryOverSourceCache = { date: "", items: null };
   let realtimeDebounceTimer = null;
   let deferredRealtimeFlushTimer = null;
   let pendingRealtimeEvents = [];
@@ -110,6 +129,7 @@
   let lastIntervalPollAt = 0;
   let supabaseSession = null;
   let zoomRafId = null;
+  let islandAlignRafId = null;
 
   const el = {
     appShell: document.getElementById("appShell"),
@@ -478,18 +498,22 @@
   }
 
   async function undoLastAction() {
+    if (isUndoing) return;
     const entry = undoStack.pop();
     updateUndoButton();
     if (!entry) {
       showToast("되돌릴 작업이 없습니다.", "↩️");
       return;
     }
+    isUndoing = true;
     try {
       lastUserMutationAt = Date.now();
       await entry.undo();
       showToast(`실행 취소: ${entry.label}`, "↩️");
     } catch (err) {
       showToast(`실행 취소 실패: ${err.message}`, "⚠️");
+    } finally {
+      isUndoing = false;
     }
   }
 
@@ -543,6 +567,17 @@
 
   function escapeAttr(str = "") {
     return escapeHtml(str).replace(/'/g, "&#39;");
+  }
+
+  function sanitizeHttpUrl(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch {
+      return "";
+    }
   }
 
   /* -------------------- 좌표 <-> 시간 변환 -------------------- */
@@ -644,10 +679,7 @@
 
   /* -------------------- 상태 분류 & 컬럼 배치 -------------------- */
 
-  function getEventTimeState(ev) {
-    const todayStr = PlannerAPI.todayKst();
-    const nowMin = getNowKstMinutes();
-
+  function getEventTimeState(ev, todayStr = PlannerAPI.todayKst(), nowMin = getNowKstMinutes()) {
     if (!ev.hasStartAt) {
       return { isNow: false, isPast: currentDate < todayStr };
     }
@@ -660,7 +692,11 @@
     }
 
     const activeEnd = ev.hasEndAt && ev.endMin !== null ? ev.endMin : ev.startMin + 30;
-    const isNow = !isEffectiveDone(ev) && ev.startMin <= nowMin && nowMin < activeEnd;
+    const isNow =
+      !isEffectiveDone(ev) &&
+      !PlannerAPI.isScheduleSkipped(ev) &&
+      ev.startMin <= nowMin &&
+      nowMin < activeEnd;
     const isPast = !isNow && activeEnd <= nowMin;
     return { isNow, isPast };
   }
@@ -712,7 +748,7 @@
       .sort((a, b) => a.startMin - b.startMin);
     const startSearch = isViewingToday()
       ? Math.max(earlyEndMin, Math.ceil(getNowKstMinutes() / step) * step)
-      : 540;
+      : Math.max(earlyEndMin, 540);
 
     let candidate = startSearch;
     const span = Math.max(15, durationMin || getDefaultDurationMin());
@@ -874,11 +910,38 @@
     }
   }
 
+  function filterCarryOverCandidatesLocally(prevItems, targetItems = []) {
+    const existingKeys = new Set(
+      (targetItems || []).map((item) => `${item.type}:${String(item.title || "").trim()}`)
+    );
+    return (prevItems || []).filter((item) => {
+      if (item.done || PlannerAPI.isScheduleSkipped(item) || item.hasStartAt || item.template_id) {
+        return false;
+      }
+      const key = `${item.type}:${String(item.title || "").trim()}`;
+      return !existingKeys.has(key);
+    });
+  }
+
+  function invalidateCarryOverSourceCache(dateStr = "") {
+    if (!dateStr || carryOverSourceCache.date === dateStr) {
+      carryOverSourceCache = { date: "", items: null };
+    }
+  }
+
   async function refreshCarryOverCount(targetDate = currentDate) {
     const token = ++carryOverCheckToken;
     const yesterday = PlannerAPI.shiftDateStr(targetDate, -1);
     try {
-      const candidates = await PlannerAPI.fetchCarryOverCandidates(yesterday, schedules);
+      let prevItems;
+      if (carryOverSourceCache.date === yesterday && Array.isArray(carryOverSourceCache.items)) {
+        prevItems = carryOverSourceCache.items;
+      } else {
+        prevItems = await PlannerAPI.fetchSchedules(yesterday, { applyRoutines: false });
+        if (token !== carryOverCheckToken || targetDate !== currentDate) return;
+        carryOverSourceCache = { date: yesterday, items: prevItems };
+      }
+      const candidates = filterCarryOverCandidatesLocally(prevItems, schedules);
       if (token !== carryOverCheckToken || targetDate !== currentDate) return;
       carryOverCount = candidates.length;
     } catch {
@@ -968,8 +1031,7 @@
     };
 
     recordLocalMutation(item.id);
-    const prevSchedules = [...schedules];
-    const prevBacklog = [...backlogItems];
+    const prevRecord = { ...item };
 
     const optimistic = PlannerAPI.normalizeScheduleRecord(
       { ...item, ...patchPayload },
@@ -986,8 +1048,8 @@
       }
       markSyncedNow();
 
-      pushUndoAction(
-        nextIsBacklog ? `'${item.title}' 백로그 보관` : `'${item.title}' 오늘로 이동`,
+      const undoEntry = pushUndoAction(
+        nextIsBacklog ? `'${item.title}' 백로그 보관` : `'${item.title}' 선택 날짜로 이동`,
         async () => {
           recordLocalMutation(item.id);
           const reverted = await PlannerAPI.patchSchedule(item.id, prevSnap, toDate);
@@ -999,67 +1061,93 @@
         }
       );
 
-      showToast(
+      showUndoToast(
         nextIsBacklog
           ? `'${item.title}'을(를) 나중에 할 일로 옮겼습니다.`
           : nextStartAt
             ? `${minToTimeStr(timeRange.startMin)}에 '${item.title}' 배치됨`
-            : `'${item.title}'을(를) 오늘 미배치 목록으로 옮겼습니다.`,
-        nextIsBacklog ? "📦" : "📌"
+            : `'${item.title}'을(를) 미배치 목록으로 옮겼습니다.`,
+        nextIsBacklog ? "📦" : "📌",
+        undoEntry
       );
     } catch (err) {
-      schedules = prevSchedules;
-      backlogItems = prevBacklog;
-      renderAll();
-      syncSwrCacheIfCurrent(currentDate, schedules);
-      syncSwrCacheIfCurrent(null, backlogItems);
+      upsertRecordInState(prevRecord, { prevDate: toDate, render: true, syncCache: true });
       showToast(`이동 실패: ${err.message}`, "⚠️");
     }
   }
 
+  let isCarryingOver = false;
+
   async function carryOverYesterdayUntimed() {
+    if (isCarryingOver) return;
+    isCarryingOver = true;
     const yesterday = PlannerAPI.shiftDateStr(currentDate, -1);
     const targetDate = currentDate;
     try {
       lastUserMutationAt = Date.now();
       const res = await PlannerAPI.carryOverUntimedFromDate(yesterday, targetDate, schedules);
+      invalidateCarryOverSourceCache(yesterday);
       if (!res.count) {
-        carryOverCount = 0;
-        updateCarryOverButtonUi();
+        if (targetDate === currentDate) {
+          carryOverCount = 0;
+          updateCarryOverButtonUi();
+        }
         showToast("어제 남은 미완료 미배치 항목이 없습니다.");
         return;
       }
 
-      schedules = PlannerAPI.sortSchedules([
-        ...schedules.filter((s) => !res.items.some((m) => m.id === s.id)),
-        ...res.items
-      ]);
-      syncSwrCacheIfCurrent(targetDate, schedules);
-      carryOverCount = 0;
-      updateCarryOverButtonUi();
-      renderAll();
+      if (targetDate === currentDate) {
+        schedules = PlannerAPI.sortSchedules([
+          ...schedules.filter((s) => !res.items.some((m) => m.id === s.id)),
+          ...res.items
+        ]);
+        syncSwrCacheIfCurrent(targetDate, schedules);
+        carryOverCount = 0;
+        updateCarryOverButtonUi();
+        renderAll();
+      } else {
+        PlannerAPI.invalidateScheduleCache(targetDate);
+      }
 
       const movedIds = res.items.map((m) => m.id);
-      pushUndoAction(`어제 미완료 ${res.count}건 이월`, async () => {
+      const undoEntry = pushUndoAction(`어제 미완료 ${res.count}건 이월`, async () => {
         for (const id of movedIds) {
+          recordLocalMutation(id);
           await PlannerAPI.patchSchedule(id, { date: yesterday, start_at: null, end_at: null }, targetDate);
         }
+        invalidateCarryOverSourceCache(yesterday);
         await loadDay(currentDate, false);
       });
 
-      showToast(`어제 미완료 ${res.count}건을 오늘 미배치 목록으로 가져왔습니다.`, "↩️");
+      showUndoToast(`어제 미완료 ${res.count}건을 오늘 미배치 목록으로 가져왔습니다.`, "↩️", undoEntry);
     } catch (err) {
       showToast(`이월 실패: ${err.message}`, "⚠️");
+    } finally {
+      isCarryingOver = false;
+    }
+  }
+
+  function flushMemoSave() {
+    if (memoSaveTimer) {
+      clearTimeout(memoSaveTimer);
+      memoSaveTimer = null;
+    }
+    if (memoSavePendingDate) {
+      const saveDate = memoSavePendingDate;
+      memoSavePendingDate = null;
+      PlannerAPI.saveWidgetsState(saveDate, widgetsState);
     }
   }
 
   async function loadDay(dateStr, scrollOptimal = true) {
+    flushMemoSave();
     const reqToken = ++loadRequestToken;
     const dateChanged = currentDate !== dateStr;
     currentDate = dateStr;
     if (dateChanged) {
       pendingRealtimeEvents = [];
       pomoState.targetManualEmpty = false;
+      clearTouchDraftSlot();
     }
     carryOverCount = 0;
     updateCarryOverButtonUi();
@@ -1077,13 +1165,21 @@
       if (scrollOptimal) {
         scrollToOptimalPosition();
       }
+    } else if (dateChanged) {
+      schedules = [];
+      renderAll();
     }
 
     loadBacklogQuietly();
+    const mutAtStart = lastUserMutationAt;
 
     try {
       const fresh = await PlannerAPI.fetchSchedules(dateStr);
-      if (reqToken !== loadRequestToken || dateStr !== currentDate) return;
+      if (reqToken !== loadRequestToken || dateStr !== currentDate) return false;
+      if (mutAtStart !== lastUserMutationAt || isUserEditingOrDragging()) {
+        syncIfChanged(false, { force: true });
+        return true;
+      }
       schedules = fresh;
       renderAll();
       refreshCarryOverCount(dateStr);
@@ -1091,8 +1187,9 @@
       if (!cached && scrollOptimal) {
         scrollToOptimalPosition();
       }
+      return true;
     } catch (err) {
-      if (reqToken !== loadRequestToken || dateStr !== currentDate) return;
+      if (reqToken !== loadRequestToken || dateStr !== currentDate) return false;
       if (cached) {
         showToast(`캐시된 일정 표시 중 (${err.message})`, "📡");
       } else {
@@ -1100,6 +1197,7 @@
         renderAll();
         showToast(err.message, "⚠️");
       }
+      return false;
     }
   }
 
@@ -1186,6 +1284,7 @@
   }
 
   async function syncIfChanged(showNotify = true, options = {}) {
+    if (isBackgroundSyncing) return false;
     const now = Date.now();
     const force = Boolean(options.force);
     if (!force && now - lastSyncCheckAt < 2000) return false;
@@ -1194,18 +1293,26 @@
     lastSyncCheckAt = now;
     isBackgroundSyncing = true;
     const targetDate = currentDate;
+    const mutAtStart = lastUserMutationAt;
 
     try {
       const [fresh, freshBacklog] = await Promise.all([
         PlannerAPI.fetchSchedules(targetDate, { applyRoutines: false }),
         PlannerAPI.fetchBacklog()
       ]);
-      if (targetDate !== currentDate || isAutoSyncPaused({ ignoreInFlight: true })) return false;
+      if (
+        targetDate !== currentDate ||
+        mutAtStart !== lastUserMutationAt ||
+        isAutoSyncPaused({ ignoreInFlight: true })
+      ) {
+        return false;
+      }
 
       const dayChanged = getScheduleSignature(fresh) !== getScheduleSignature(schedules);
       const backlogChanged = getScheduleSignature(freshBacklog) !== getScheduleSignature(backlogItems);
       markSyncedNow();
       if (dayChanged || backlogChanged) {
+        if (dayChanged) invalidateCarryOverSourceCache(targetDate);
         schedules = fresh;
         backlogItems = freshBacklog;
         renderAll();
@@ -1310,7 +1417,11 @@
       const existing = eventObj.id ? findItemById(eventObj.id) : null;
       if (eventObj.eventType === "DELETE") {
         if (!existing) {
-          PlannerAPI.removeFromCacheAfterDelete(eventObj.id, eventObj.oldRow?.date ?? null);
+          const oldDateHint =
+            eventObj.oldRow && Object.prototype.hasOwnProperty.call(eventObj.oldRow, "date")
+              ? (eventObj.oldRow.date ?? null)
+              : undefined;
+          PlannerAPI.removeFromCacheAfterDelete(eventObj.id, oldDateHint);
           return { changed: false, isExternal: false };
         }
         const isExternal = !isRecentLocalMutation(eventObj.id);
@@ -1397,9 +1508,12 @@
           ...batch.filter((e) => e.kind !== "postgres")
         ];
 
-        for (const ev of orderedBatch) {
+        for (let i = 0; i < orderedBatch.length; i += 1) {
+          const ev = orderedBatch[i];
           if (isUserEditingOrDragging()) {
-            queuePendingRealtimeEvent(ev);
+            for (let j = i; j < orderedBatch.length; j += 1) {
+              queuePendingRealtimeEvent(orderedBatch[j]);
+            }
             break;
           }
           if (ev.kind === "broadcast" && ev.id && postgresIdsInBatch.has(ev.id)) {
@@ -1459,7 +1573,7 @@
   let wasRealtimeConnectedOnce = false;
   let hasDisconnectedRealtime = false;
 
-  async function disconnectRealtime() {
+  async function teardownRealtimeChannels() {
     clearTimeout(realtimeDebounceTimer);
     clearTimeout(deferredRealtimeFlushTimer);
     const dbCh = realtimeChannel;
@@ -1487,41 +1601,53 @@
     }
   }
 
+  async function disconnectRealtime() {
+    realtimeConnGen += 1;
+    await teardownRealtimeChannels();
+  }
+
   async function setupRealtimeSync(forceReconnect = false) {
+    if (realtimeConnecting) {
+      if (forceReconnect) realtimeReconnectQueued = true;
+      return;
+    }
     if (PlannerAPI.getSettings().mode !== "supabase") {
       await disconnectRealtime();
       updateApiBadge();
       return;
     }
-    if (!supabaseSession) {
-      try {
-        supabaseSession = await PlannerAPI.getSupabaseSession();
-      } catch {
-        supabaseSession = null;
-      }
-    }
-    if (!supabaseSession) {
-      await disconnectRealtime();
-      return;
-    }
-
-    const nextKey = `supabase|${supabaseSession.user?.id || ""}`;
-    if (
-      !forceReconnect &&
-      (realtimeConnecting || (realtimeChannel && realtimeBroadcastChannel && realtimeConfigKey === nextKey))
-    ) {
-      return;
-    }
 
     realtimeConnecting = true;
+    const myGen = ++realtimeConnGen;
     try {
+      if (!supabaseSession) {
+        try {
+          supabaseSession = await PlannerAPI.getSupabaseSession();
+        } catch {
+          supabaseSession = null;
+        }
+      }
+      if (myGen !== realtimeConnGen) return;
+      if (!supabaseSession) {
+        await disconnectRealtime();
+        return;
+      }
+
+      const nextKey = `supabase|${supabaseSession.user?.id || ""}`;
+      if (!forceReconnect && realtimeChannel && realtimeBroadcastChannel && realtimeConfigKey === nextKey) {
+        return;
+      }
+
       const sb = await PlannerAPI.getSupabaseClient();
-      await disconnectRealtime();
+      if (myGen !== realtimeConnGen) return;
+      await teardownRealtimeChannels();
+      if (myGen !== realtimeConnGen) return;
 
       realtimeConfigKey = nextKey;
       realtimeClient = sb;
 
       const updateConnectionStatus = (channelType, status) => {
+        if (myGen !== realtimeConnGen) return;
         if (channelType === "db") {
           realtimeDbSubOk = status === "SUBSCRIBED";
         } else if (channelType === "broadcast") {
@@ -1555,12 +1681,19 @@
           "postgres_changes",
           { event: "*", schema: "public", table: "schedules" },
           (payload) => {
+            if (myGen !== realtimeConnGen) return;
             const eventType = String(payload?.eventType || "").toUpperCase();
             const nextRow = payload?.new && Object.keys(payload.new).length ? payload.new : null;
             const oldRow = payload?.old && Object.keys(payload.old).length ? payload.old : null;
             const id = nextRow?.id || oldRow?.id || null;
             const changedDate = nextRow ? nextRow.date ?? null : undefined;
-            const oldDate = oldRow ? oldRow.date ?? null : undefined;
+            const oldDate =
+              oldRow && Object.prototype.hasOwnProperty.call(oldRow, "date")
+                ? (oldRow.date ?? null)
+                : undefined;
+
+            if (changedDate) invalidateCarryOverSourceCache(changedDate);
+            if (oldDate) invalidateCarryOverSourceCache(oldDate);
 
             if (changedDate !== undefined && changedDate !== currentDate) {
               PlannerAPI.invalidateScheduleCache(changedDate);
@@ -1592,6 +1725,7 @@
           "postgres_changes",
           { event: "*", schema: "public", table: "planner_ddays" },
           () => {
+            if (myGen !== realtimeConnGen) return;
             loadDdaysQuietly();
           }
         )
@@ -1600,6 +1734,7 @@
       realtimeBroadcastChannel = sb
         .channel("muse-schedules")
         .on("broadcast", { event: "schedules_changed" }, (rawMsg) => {
+          if (myGen !== realtimeConnGen) return;
           const payload =
             rawMsg?.payload && typeof rawMsg.payload === "object" ? rawMsg.payload : rawMsg || {};
           const action = String(payload.action || "").toLowerCase();
@@ -1609,6 +1744,8 @@
           const date = hasDate ? payload.date : undefined;
           const prevDate = hasPrevDate ? payload.prevDate : undefined;
 
+          if (date) invalidateCarryOverSourceCache(date);
+          if (prevDate) invalidateCarryOverSourceCache(prevDate);
           if (date !== undefined) PlannerAPI.invalidateScheduleCache(date);
           if (prevDate !== undefined) PlannerAPI.invalidateScheduleCache(prevDate);
 
@@ -1624,12 +1761,13 @@
             kind: "broadcast",
             action,
             id,
-            date: date === undefined ? null : date,
-            prevDate: prevDate === undefined ? null : prevDate,
+            date,
+            prevDate,
             receivedAt: Date.now()
           });
         })
         .on("broadcast", { event: "ddays_changed" }, () => {
+          if (myGen !== realtimeConnGen) return;
           loadDdaysQuietly();
         })
         .subscribe((status) => updateConnectionStatus("broadcast", status));
@@ -1638,6 +1776,10 @@
       updateApiBadge();
     } finally {
       realtimeConnecting = false;
+      if (realtimeReconnectQueued) {
+        realtimeReconnectQueued = false;
+        setTimeout(() => setupRealtimeSync(false), 0);
+      }
     }
   }
 
@@ -1677,7 +1819,7 @@
   function scrollToOptimalPosition(smooth = false) {
     const earlyEndMin = getEarlyEndMin();
     const timed = schedules.filter((e) => e.hasStartAt);
-    let targetMin = 540;
+    let targetMin = Math.max(earlyEndMin, 540);
     if (isViewingToday()) {
       const nowMin = getNowKstMinutes();
       const firstTimedMin = timed.length ? timed[0].startMin : nowMin;
@@ -1733,7 +1875,7 @@
     if (idx === -1) return;
 
     const prev = { ...listRef[idx] };
-    const dateHint = isBacklog ? null : currentDate;
+    const targetDate = isBacklog ? null : (prev.date ?? currentDate);
     recordLocalMutation(id);
     const nextItem = {
       ...prev,
@@ -1744,49 +1886,54 @@
     if (isBacklog) {
       backlogItems[idx] = nextItem;
       syncSwrCacheIfCurrent(null, backlogItems);
-    } else {
+    } else if (targetDate === currentDate) {
       schedules[idx] = nextItem;
-      syncSwrCacheIfCurrent(currentDate, schedules);
+      syncSwrCacheIfCurrent(targetDate, schedules);
     }
     renderAll();
 
-    let undoEntry = null;
-    if (recordUndo) {
-      undoEntry = pushUndoAction(`'${prev.title}' 완료 상태`, async () => {
-        await toggleScheduleDone(id, prev.done, { recordUndo: false });
-      });
-    }
-
     try {
-      const updated = await PlannerAPI.patchSchedule(id, { done: checked }, dateHint);
+      const updated = await PlannerAPI.patchSchedule(id, { done: checked }, targetDate);
       if (updated) {
         recordLocalMutation(id);
         if (isBacklog) {
           const curIdx = backlogItems.findIndex((b) => b.id === id);
           if (curIdx !== -1) backlogItems[curIdx] = updated;
           syncSwrCacheIfCurrent(null, backlogItems);
-        } else {
+        } else if (targetDate === currentDate) {
           const curIdx = schedules.findIndex((s) => s.id === id);
           if (curIdx !== -1) schedules[curIdx] = updated;
-          syncSwrCacheIfCurrent(currentDate, schedules);
+          syncSwrCacheIfCurrent(targetDate, schedules);
+        } else if (PlannerAPI.getSettings().mode === "supabase") {
+          PlannerAPI.syncCacheForRecord(updated, targetDate);
         }
-        renderAll();
+        if (isBacklog || targetDate === currentDate) renderAll();
       }
       markSyncedNow();
       if (recordUndo) {
-        showUndoToast(checked ? `'${prev.title}' 완료!` : `'${prev.title}' 완료 해제`, checked ? "✅" : "↩️", undoEntry);
+        const undoEntry = pushUndoAction(`'${prev.title}' 완료 상태`, async () => {
+          await toggleScheduleDone(id, prev.done, { recordUndo: false });
+        });
+        showUndoToast(
+          checked ? `'${prev.title}' 완료!` : `'${prev.title}' 완료 해제`,
+          checked ? "✅" : "↩️",
+          undoEntry
+        );
       }
     } catch (err) {
       if (isBacklog) {
         const curIdx = backlogItems.findIndex((b) => b.id === id);
         if (curIdx !== -1) backlogItems[curIdx] = prev;
         syncSwrCacheIfCurrent(null, backlogItems);
-      } else {
+        renderAll();
+      } else if (targetDate === currentDate) {
         const curIdx = schedules.findIndex((s) => s.id === id);
         if (curIdx !== -1) schedules[curIdx] = prev;
-        syncSwrCacheIfCurrent(currentDate, schedules);
+        syncSwrCacheIfCurrent(targetDate, schedules);
+        renderAll();
+      } else if (PlannerAPI.getSettings().mode === "supabase") {
+        PlannerAPI.syncCacheForRecord(prev, targetDate);
       }
-      renderAll();
       showToast(`완료 저장 실패: ${err.message}`, "⚠️");
     }
   }
@@ -1799,8 +1946,6 @@
     const isBacklog = Boolean(removedBacklog) || targetDate === null || (removed && removed.date === null);
     const effectiveDate = targetDate !== undefined ? targetDate : isBacklog ? null : currentDate;
 
-    const prevSchedules = [...schedules];
-    const prevBacklog = [...backlogItems];
     recordLocalMutation(id);
     removeRecordFromState(id, effectiveDate, { render: true, syncCache: true });
 
@@ -1818,7 +1963,8 @@
             title: snapshot.title,
             type: snapshot.type,
             source: snapshot.source,
-            memo: snapshot.memo || ""
+            memo: snapshot.memo || "",
+            template_id: snapshot.template_id ?? null
           });
           recordLocalMutation(recreated.id);
           const finalRec = snapshot.done
@@ -1835,11 +1981,13 @@
         showUndoToast(`'${snapshot.title}' 삭제됨`, "🗑️", undoEntry, 5500);
       }
     } catch (err) {
-      schedules = prevSchedules;
-      backlogItems = prevBacklog;
-      renderAll();
-      syncSwrCacheIfCurrent(currentDate, schedules);
-      syncSwrCacheIfCurrent(null, backlogItems);
+      if (removed) {
+        upsertRecordInState(removed, {
+          prevDate: effectiveDate,
+          render: effectiveDate === null || effectiveDate === currentDate,
+          syncCache: true
+        });
+      }
       showToast(`삭제 실패: ${err.message}`, "⚠️");
     }
   }
@@ -1854,7 +2002,13 @@
     let cursor = movedAnchorVisualEnd;
     const others = schedules
       .filter((s) => {
-        if (s.id === ev.id || !s.hasStartAt || isEffectiveDone(s) || s.type === "reminder") {
+        if (
+          s.id === ev.id ||
+          !s.hasStartAt ||
+          isEffectiveDone(s) ||
+          PlannerAPI.isScheduleSkipped(s) ||
+          s.type === "reminder"
+        ) {
           return false;
         }
         // 이동/리사이즈 전부터 이미 겹쳐 있던 일정은 의도된 겹침으로 간주하여 연쇄 밀기에서 제외
@@ -1870,18 +2024,20 @@
         const itemSpan = item.hasEndAt ? item.endMin - item.startMin : null;
         const nextItemStart = clamp(cursor, 0, itemSpan ? 1440 - itemSpan : 1425);
         const nextItemEnd = itemSpan !== null ? nextItemStart + itemSpan : null;
-        cascadePatches.push({
-          item,
-          id: item.id,
-          date: item.date,
-          nextStartMin: nextItemStart,
-          nextEndMin: nextItemEnd,
-          patch: {
-            start_at: PlannerAPI.kstMinutesToIso(item.date, nextItemStart),
-            end_at:
-              nextItemEnd !== null ? PlannerAPI.kstMinutesToIso(item.date, nextItemEnd) : null
-          }
-        });
+        if (nextItemStart !== item.startMin || nextItemEnd !== (item.hasEndAt ? item.endMin : null)) {
+          cascadePatches.push({
+            item,
+            id: item.id,
+            date: item.date,
+            nextStartMin: nextItemStart,
+            nextEndMin: nextItemEnd,
+            patch: {
+              start_at: PlannerAPI.kstMinutesToIso(item.date, nextItemStart),
+              end_at:
+                nextItemEnd !== null ? PlannerAPI.kstMinutesToIso(item.date, nextItemEnd) : null
+            }
+          });
+        }
         cursor = Math.max(
           cursor,
           nextItemEnd !== null ? nextItemEnd : Math.min(1440, nextItemStart + 30)
@@ -1892,32 +2048,24 @@
   }
 
   async function commitScheduleTimeChange(ev, nextStartMin, nextEndMinOrNull, options = {}) {
-    const { recordUndo = true, customStartIso, customEndIso } = options;
-    const prevSchedulesSnapshot = schedules.map((s) => ({ ...s }));
-    const affectedSnapshots = [{ id: ev.id, date: ev.date, start_at: ev.start_at, end_at: ev.end_at }];
+    const { recordUndo = true, customStartIso, customEndIso, successToast = null } = options;
+    const targetDate = ev.date ?? currentDate;
 
     const hasCustomStart = customStartIso !== undefined;
     const nextStartIso = hasCustomStart
       ? customStartIso
-      : PlannerAPI.kstMinutesToIso(ev.date, nextStartMin);
+      : PlannerAPI.kstMinutesToIso(targetDate, nextStartMin);
     const nextEndIso = hasCustomStart
       ? customEndIso ?? null
       : nextEndMinOrNull !== null
-        ? PlannerAPI.kstMinutesToIso(ev.date, nextEndMinOrNull)
+        ? PlannerAPI.kstMinutesToIso(targetDate, nextEndMinOrNull)
         : null;
 
     // 연쇄 밀기 대상 계산 (리마인더 및 기존에 이미 겹쳐 있던 일정은 제외)
     const cascadePatches = !hasCustomStart
       ? computeCascadePatches(ev, nextStartMin, nextEndMinOrNull)
       : [];
-    for (const cp of cascadePatches) {
-      affectedSnapshots.push({
-        id: cp.item.id,
-        date: cp.item.date,
-        start_at: cp.item.start_at,
-        end_at: cp.item.end_at
-      });
-    }
+    const affectedSnapshots = [{ ...ev }, ...cascadePatches.map((cp) => ({ ...cp.item }))];
 
     // 0ms Optimistic 즉시 반영
     const nowIso = new Date().toISOString();
@@ -1928,73 +2076,115 @@
       recordLocalMutation(cp.id);
     }
 
-    schedules = PlannerAPI.sortSchedules(
-      schedules.map((item) => {
-        const p = patchMap.get(item.id);
-        if (!p) return item;
-        return PlannerAPI.normalizeScheduleRecord(
-          { ...item, start_at: p.start_at, end_at: p.end_at, updated_at: nowIso },
-          item.date
-        );
-      })
-    );
-    syncSwrCacheIfCurrent(currentDate, schedules);
-    renderAll();
-
-    let undoEntry = null;
-    if (recordUndo) {
-      undoEntry = pushUndoAction(`'${ev.title}' 시간 변경`, async () => {
-        const undoMap = new Map(affectedSnapshots.map((snapItem) => [snapItem.id, snapItem]));
-        for (const snapItem of affectedSnapshots) {
-          recordLocalMutation(snapItem.id);
-        }
-        schedules = PlannerAPI.sortSchedules(
-          schedules.map((item) => {
-            const snapItem = undoMap.get(item.id);
-            if (!snapItem) return item;
-            return PlannerAPI.normalizeScheduleRecord(
-              { ...item, start_at: snapItem.start_at, end_at: snapItem.end_at, updated_at: new Date().toISOString() },
-              item.date
-            );
-          })
-        );
-        syncSwrCacheIfCurrent(currentDate, schedules);
-        renderAll();
-        const restored = await Promise.all(
-          affectedSnapshots.map((snapItem) =>
-            PlannerAPI.patchSchedule(
-              snapItem.id,
-              { start_at: snapItem.start_at, end_at: snapItem.end_at },
-              snapItem.date
-            )
-          )
-        );
-        const restoredMap = new Map(restored.filter(Boolean).map((r) => [r.id, r]));
-        schedules = PlannerAPI.sortSchedules(schedules.map((item) => restoredMap.get(item.id) || item));
-        syncSwrCacheIfCurrent(currentDate, schedules);
-        renderAll();
-        markSyncedNow();
-      });
+    if (targetDate === currentDate) {
+      schedules = PlannerAPI.sortSchedules(
+        schedules.map((item) => {
+          const p = patchMap.get(item.id);
+          if (!p) return item;
+          return PlannerAPI.normalizeScheduleRecord(
+            { ...item, start_at: p.start_at, end_at: p.end_at, updated_at: nowIso },
+            item.date ?? targetDate
+          );
+        })
+      );
+      syncSwrCacheIfCurrent(targetDate, schedules);
+      renderAll();
     }
 
     try {
       const patchResults = await Promise.all([
-        PlannerAPI.patchSchedule(ev.id, { start_at: nextStartIso, end_at: nextEndIso }, currentDate),
-        ...cascadePatches.map((cp) => PlannerAPI.patchSchedule(cp.id, cp.patch, currentDate))
+        PlannerAPI.patchSchedule(ev.id, { start_at: nextStartIso, end_at: nextEndIso }, targetDate),
+        ...cascadePatches.map((cp) => PlannerAPI.patchSchedule(cp.id, cp.patch, cp.date ?? targetDate))
       ]);
       const resultMap = new Map(patchResults.filter(Boolean).map((r) => [r.id, r]));
-      schedules = PlannerAPI.sortSchedules(schedules.map((item) => resultMap.get(item.id) || item));
-      syncSwrCacheIfCurrent(currentDate, schedules);
-      renderAll();
-      markSyncedNow();
-      if (recordUndo && undoEntry && !hasCustomStart) {
-        showUndoToast(`'${ev.title}' 시간 변경됨`, "🕒", undoEntry, 4000);
+      if (targetDate === currentDate) {
+        schedules = PlannerAPI.sortSchedules(schedules.map((item) => resultMap.get(item.id) || item));
+        syncSwrCacheIfCurrent(targetDate, schedules);
+        renderAll();
+      } else if (PlannerAPI.getSettings().mode === "supabase") {
+        for (const r of resultMap.values()) {
+          PlannerAPI.syncCacheForRecord(r, r.date ?? targetDate);
+        }
       }
+      markSyncedNow();
+
+      let undoEntry = null;
+      if (recordUndo) {
+        undoEntry = pushUndoAction(`'${ev.title}' 시간 변경`, async () => {
+          const undoMap = new Map(affectedSnapshots.map((snapItem) => [snapItem.id, snapItem]));
+          for (const snapItem of affectedSnapshots) {
+            recordLocalMutation(snapItem.id);
+          }
+          if (targetDate === currentDate) {
+            schedules = PlannerAPI.sortSchedules(
+              schedules.map((item) => {
+                const snapItem = undoMap.get(item.id);
+                if (!snapItem) return item;
+                return PlannerAPI.normalizeScheduleRecord(
+                  { ...item, start_at: snapItem.start_at, end_at: snapItem.end_at, updated_at: new Date().toISOString() },
+                  snapItem.date ?? targetDate
+                );
+              })
+            );
+            syncSwrCacheIfCurrent(targetDate, schedules);
+            renderAll();
+          }
+          const restored = await Promise.all(
+            affectedSnapshots.map((snapItem) =>
+              PlannerAPI.patchSchedule(
+                snapItem.id,
+                { start_at: snapItem.start_at, end_at: snapItem.end_at },
+                snapItem.date ?? targetDate
+              )
+            )
+          );
+          const restoredMap = new Map(restored.filter(Boolean).map((r) => [r.id, r]));
+          if (targetDate === currentDate) {
+            schedules = PlannerAPI.sortSchedules(schedules.map((item) => restoredMap.get(item.id) || item));
+            syncSwrCacheIfCurrent(targetDate, schedules);
+            renderAll();
+          } else if (PlannerAPI.getSettings().mode === "supabase") {
+            for (const r of restoredMap.values()) {
+              PlannerAPI.syncCacheForRecord(r, r.date ?? targetDate);
+            }
+          }
+          markSyncedNow();
+        });
+      }
+      if (recordUndo && undoEntry && (!hasCustomStart || successToast)) {
+        showUndoToast(
+          successToast?.msg || `'${ev.title}' 시간 변경됨`,
+          successToast?.icon || "🕒",
+          undoEntry,
+          4000
+        );
+      }
+      return true;
     } catch (err) {
-      schedules = prevSchedulesSnapshot;
-      syncSwrCacheIfCurrent(currentDate, schedules);
-      renderAll();
+      const restoreMap = new Map(affectedSnapshots.map((snapItem) => [snapItem.id, snapItem]));
+      if (targetDate === currentDate) {
+        schedules = PlannerAPI.sortSchedules(
+          schedules.map((item) => {
+            const snapItem = restoreMap.get(item.id);
+            if (!snapItem) return item;
+            return PlannerAPI.normalizeScheduleRecord(
+              { ...item, start_at: snapItem.start_at, end_at: snapItem.end_at, updated_at: nowIso },
+              snapItem.date ?? targetDate
+            );
+          })
+        );
+        syncSwrCacheIfCurrent(targetDate, schedules);
+        renderAll();
+      } else if (PlannerAPI.getSettings().mode === "supabase") {
+        for (const snapItem of affectedSnapshots) {
+          PlannerAPI.syncCacheForRecord(
+            PlannerAPI.normalizeScheduleRecord(snapItem, snapItem.date ?? targetDate),
+            snapItem.date ?? targetDate
+          );
+        }
+      }
       showToast(`시간 수정 실패: ${err.message}`, "⚠️");
+      return false;
     }
   }
 
@@ -2012,6 +2202,9 @@
 
   function applyPrefsToUI() {
     document.documentElement.setAttribute("data-theme", prefs.theme);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", prefs.theme === "light" ? "#f5f7fb" : "#0f1117");
     document.body.classList.toggle("no-dim-completed", prefs.dimCompleted === false);
 
     if (el.snapSelect) el.snapSelect.value = String(prefs.snapMin);
@@ -2062,10 +2255,15 @@
   function applyWidgetOrder() {
     const container = document.querySelector(".right-widgets");
     if (!container) return;
-    (prefs.widgetOrder || []).forEach((key) => {
-      const card = document.getElementById(`widget-${key}`);
-      if (card) container.appendChild(card);
-    });
+    const desired = (prefs.widgetOrder || [])
+      .map((key) => document.getElementById(`widget-${key}`))
+      .filter(Boolean);
+    const current = [...container.querySelectorAll(":scope > .widget-card")];
+    const orderMatches =
+      desired.length === current.length && desired.every((card, index) => current[index] === card);
+    if (!orderMatches) {
+      desired.forEach((card) => container.appendChild(card));
+    }
     const visible = [...container.querySelectorAll(".widget-card:not(.hidden)")];
     visible.forEach((card, index) => {
       const up = card.querySelector('[data-widget-move="-1"]');
@@ -2122,13 +2320,21 @@
       if (drag.y < bounds.top + 45) container.scrollTop -= 9;
       if (drag.y > bounds.bottom - 45) container.scrollTop += 9;
       const cards = [...container.querySelectorAll(".widget-card:not(.hidden)")].filter((card) => card !== drag.card);
+      const cardMetrics = cards.map((card) => ({ card, rect: card.getBoundingClientRect() }));
       clearMarker();
       const inside = drag.x >= bounds.left && drag.x <= bounds.right && drag.y >= bounds.top && drag.y <= bounds.bottom;
-      drag.target = inside ? cards.find((card) => {
-        const rect = card.getBoundingClientRect();
-        return drag.y < rect.top + rect.height / 2;
-      }) || cards[cards.length - 1] : null;
-      drag.after = inside && drag.target === cards[cards.length - 1] && drag.y >= drag.target.getBoundingClientRect().top + drag.target.offsetHeight / 2;
+      if (!inside || !cardMetrics.length) {
+        drag.target = null;
+        drag.after = false;
+      } else {
+        const hit =
+          cardMetrics.find(({ rect }) => drag.y < rect.top + rect.height / 2) ||
+          cardMetrics[cardMetrics.length - 1];
+        drag.target = hit.card;
+        drag.after =
+          hit === cardMetrics[cardMetrics.length - 1] &&
+          drag.y >= hit.rect.top + hit.rect.height / 2;
+      }
       if (drag.target) drag.target.classList.add(drag.after ? "widget-drop-after" : "widget-drop-before");
       frame = requestAnimationFrame(track);
     };
@@ -2282,20 +2488,24 @@
 
     buildCardsFn();
 
-    const movedCards = [];
+    const measurements = [];
     container.querySelectorAll("[data-id]").forEach((node) => {
       const oldTop = prevTops.get(node.dataset.id);
       if (oldTop === undefined) return;
       const newTop = node.getBoundingClientRect().top;
       const deltaY = oldTop - newTop;
       if (Math.abs(deltaY) < 1.5) return;
+      measurements.push([node, deltaY]);
+    });
 
+    const movedCards = [];
+    for (const [node, deltaY] of measurements) {
       node.style.transition = "none";
       node.style.transform = `translateY(${deltaY}px)`;
       node.style.zIndex = deltaY < 0 ? "5" : "2";
       node.style.position = "relative";
       movedCards.push(node);
-    });
+    }
 
     if (!movedCards.length) return;
 
@@ -2335,9 +2545,14 @@
       el.mobileDockBadge.classList.toggle("hidden", pendingDockCount === 0);
     }
 
-    const untimedKey = untimed
-      .map((s) => `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`)
-      .join("|");
+    const untimedKey =
+      `${currentDate}::` +
+      untimed
+        .map(
+          (s) =>
+            `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`
+        )
+        .join("|");
     if (el.untimedList.dataset.renderKey !== untimedKey) {
       el.untimedList.dataset.renderKey = untimedKey;
       animateListReorder(el.untimedList, () => {
@@ -2346,6 +2561,7 @@
           el.untimedList.innerHTML = `<div class="empty-hint">시간 미정 할 일이 없습니다.<br/>위에서 추가하거나 타임라인에서 빼오세요.</div>`;
           return;
         }
+        const untimedFrag = document.createDocumentFragment();
         for (const item of untimed) {
           const checkable = isItemCheckable(item);
           const itemDone = isEffectiveDone(item);
@@ -2379,13 +2595,14 @@
           });
 
           card.querySelector(".place-btn").addEventListener("click", async () => {
+            const liveItem = findItemById(item.id) || item;
             const startMin = findNextAvailableSlot(30);
-            const endMin = item.type === "reminder" ? null : Math.min(1440, startMin + 30);
-            await commitScheduleTimeChange(item, startMin, endMin);
+            const endMin = liveItem.type === "reminder" ? null : Math.min(1440, startMin + 30);
+            await commitScheduleTimeChange(liveItem, startMin, endMin);
           });
 
           card.querySelector(".defer-btn").addEventListener("click", () => {
-            moveItemBetweenDayAndBacklog(item, null);
+            moveItemBetweenDayAndBacklog(findItemById(item.id) || item, null);
           });
 
           card.querySelector(".del-btn").addEventListener("click", (e) => {
@@ -2399,12 +2616,13 @@
               e.preventDefault();
               return;
             }
+            const liveItem = findItemById(item.id) || item;
             activeHtmlDragPayload = {
               kind: "untimed",
-              id: item.id,
-              title: item.title,
-              durationMin: item.type === "reminder" ? 0 : getDefaultDurationMin(),
-              type: item.type
+              id: liveItem.id,
+              title: liveItem.title,
+              durationMin: liveItem.type === "reminder" ? 0 : getDefaultDurationMin(),
+              type: liveItem.type
             };
             card.classList.add("is-dragging");
             if (e.dataTransfer) {
@@ -2420,8 +2638,9 @@
             scheduleFlushPendingRealtime();
           });
 
-          el.untimedList.appendChild(card);
+          untimedFrag.appendChild(card);
         }
+        el.untimedList.appendChild(untimedFrag);
       });
     }
 
@@ -2436,11 +2655,12 @@
 
       if (prefs.showPlacedList !== false) {
         const placedKey =
+          `${currentDate}::` +
           (prefs.placedTasksOnly ? "t:" : "a:") +
           placedFiltered
             .map(
               (s) =>
-                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}`
+                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}`
             )
             .join("|");
         if (el.placedList.dataset.renderKey !== placedKey) {
@@ -2455,6 +2675,7 @@
               }</div>`;
               return;
             }
+            const placedFrag = document.createDocumentFragment();
             for (const item of placedFiltered) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
@@ -2491,16 +2712,18 @@
                 openEventModal(item.id);
               });
 
-              card.querySelector(".jump-btn").addEventListener("click", () => {
-                jumpToSchedule(item);
+              card.querySelector(".jump-btn").addEventListener("click", (e) => {
+                e.stopPropagation();
+                jumpToSchedule(findItemById(item.id) || item);
               });
 
               card.querySelector(".unplace-btn").addEventListener("click", async () => {
-                await commitScheduleTimeChange(item, null, null, {
+                const liveItem = findItemById(item.id) || item;
+                await commitScheduleTimeChange(liveItem, null, null, {
                   customStartIso: null,
-                  customEndIso: null
+                  customEndIso: null,
+                  successToast: { msg: "미배치 목록으로 옮겼습니다.", icon: "📥" }
                 });
-                showToast("미배치 목록으로 옮겼습니다.", "📥");
               });
 
               card.addEventListener("dragstart", (e) => {
@@ -2508,18 +2731,19 @@
                   e.preventDefault();
                   return;
                 }
+                const liveItem = findItemById(item.id) || item;
                 const dur =
-                  item.type === "reminder"
+                  liveItem.type === "reminder"
                     ? 0
-                    : item.hasEndAt && item.endMin !== null
-                      ? Math.max(15, item.endMin - item.startMin)
+                    : liveItem.hasEndAt && liveItem.endMin !== null
+                      ? Math.max(15, liveItem.endMin - liveItem.startMin)
                       : getDefaultDurationMin();
                 activeHtmlDragPayload = {
                   kind: "placed",
-                  id: item.id,
-                  title: item.title,
+                  id: liveItem.id,
+                  title: liveItem.title,
                   durationMin: dur,
-                  type: item.type
+                  type: liveItem.type
                 };
                 card.classList.add("is-dragging");
                 if (e.dataTransfer) {
@@ -2535,8 +2759,9 @@
                 scheduleFlushPendingRealtime();
               });
 
-              el.placedList.appendChild(card);
+              placedFrag.appendChild(card);
             }
+            el.placedList.appendChild(placedFrag);
           });
         }
       }
@@ -2548,7 +2773,10 @@
 
       if (prefs.showBacklogList !== false) {
         const backlogKey = backlogSorted
-          .map((s) => `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`)
+          .map(
+            (s) =>
+              `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.type}:${s.title}`
+          )
           .join("|");
         if (el.backlogList.dataset.renderKey !== backlogKey) {
           el.backlogList.dataset.renderKey = backlogKey;
@@ -2558,6 +2786,7 @@
               el.backlogList.innerHTML = `<div class="empty-hint">나중에 할 일이 없습니다.<br/>위에서 추가하거나 미배치 카드의 📦 버튼·드래그로 옮기세요.</div>`;
               return;
             }
+            const backlogFrag = document.createDocumentFragment();
             for (const item of backlogSorted) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
@@ -2590,7 +2819,7 @@
               });
 
               card.querySelector(".to-today-btn").addEventListener("click", () => {
-                moveItemBetweenDayAndBacklog(item, currentDate);
+                moveItemBetweenDayAndBacklog(findItemById(item.id) || item, currentDate);
               });
 
               card.querySelector(".del-btn").addEventListener("click", (e) => {
@@ -2604,12 +2833,13 @@
                   e.preventDefault();
                   return;
                 }
+                const liveItem = findItemById(item.id) || item;
                 activeHtmlDragPayload = {
                   kind: "backlog",
-                  id: item.id,
-                  title: item.title,
-                  durationMin: item.type === "reminder" ? 0 : getDefaultDurationMin(),
-                  type: item.type
+                  id: liveItem.id,
+                  title: liveItem.title,
+                  durationMin: liveItem.type === "reminder" ? 0 : getDefaultDurationMin(),
+                  type: liveItem.type
                 };
                 card.classList.add("is-dragging");
                 if (e.dataTransfer) {
@@ -2625,16 +2855,22 @@
                 scheduleFlushPendingRealtime();
               });
 
-              el.backlogList.appendChild(card);
+              backlogFrag.appendChild(card);
             }
+            el.backlogList.appendChild(backlogFrag);
           });
         }
       }
     }
 
-    const remindersKey = reminders
-      .map((s) => `${s.id}:${s.done ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}`)
-      .join("|");
+    const remindersKey =
+      `${currentDate}::` +
+      reminders
+        .map(
+          (s) =>
+            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}`
+        )
+        .join("|");
     if (el.reminderHighlightList.dataset.renderKey !== remindersKey) {
       el.reminderHighlightList.dataset.renderKey = remindersKey;
       animateListReorder(el.reminderHighlightList, () => {
@@ -2643,6 +2879,7 @@
           el.reminderHighlightList.innerHTML = `<div class="empty-hint">등록된 알림 일정이 없습니다.</div>`;
           return;
         }
+        const remindersFrag = document.createDocumentFragment();
         for (const rem of reminders) {
           const card = document.createElement("div");
           card.className = `reminder-pill-card ${rem.done ? "is-done" : ""}`;
@@ -2657,16 +2894,19 @@
             openEventModal(rem.id);
           });
 
-          card.addEventListener("click", () => {
-            if (rem.hasStartAt) {
-              jumpToSchedule(rem);
+          card.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const liveRem = findItemById(rem.id) || rem;
+            if (liveRem.hasStartAt) {
+              jumpToSchedule(liveRem);
             } else {
-              openEventModal(rem.id);
+              openEventModal(liveRem.id);
             }
           });
 
-          el.reminderHighlightList.appendChild(card);
+          remindersFrag.appendChild(card);
         }
+        el.reminderHighlightList.appendChild(remindersFrag);
       });
     }
   }
@@ -2718,7 +2958,8 @@
         ? `23:30 ~ ${earlyEndLabel}`
         : `새벽 ${earlyStartLabel} ~ ${earlyEndLabel}`;
       banner.innerHTML = `<span>🌙 ${bannerRangeLabel} 접힘 (클릭해 펼치기${earlyCount ? ` · 일정 ${earlyCount}개` : ""})</span>`;
-      banner.addEventListener("click", () => {
+      banner.addEventListener("click", (e) => {
+        e.stopPropagation();
         prefs.earlyCollapsed = false;
         PlannerAPI.savePrefs(prefs);
         renderAll();
@@ -2736,6 +2977,8 @@
     el.eventsLayer.innerHTML = "";
     const earlyStartMin = getEarlyStartMin();
     const earlyEndMin = getEarlyEndMin();
+    const todayStr = PlannerAPI.todayKst();
+    const nowMin = getNowKstMinutes();
 
     const timedEvents = schedules.filter((ev) => {
       if (!ev.hasStartAt) return false;
@@ -2763,7 +3006,9 @@
           ? earlyEndMin
           : ev.startMin;
       const visualEnd =
-        ev.startMin < earlyEndMin && ev.visualEndMin > earlyEndMin ? earlyEndMin : ev.visualEndMin;
+        prefs.earlyCollapsed && visualStart < earlyEndMin && ev.visualEndMin > earlyEndMin
+          ? earlyEndMin
+          : ev.visualEndMin;
       const top = minToY(visualStart);
       const bottom = endMinToY(visualEnd, visualStart);
       const height = Math.max(26, bottom - top);
@@ -2782,7 +3027,7 @@
               ? "end"
               : "middle";
 
-      const { isNow, isPast } = getEventTimeState(ev);
+      const { isNow, isPast } = getEventTimeState(ev, todayStr, nowMin);
       const isFilteredOut = activeTypeFilter !== "all" && ev.type !== activeTypeFilter;
 
       const block = document.createElement("div");
@@ -3110,6 +3355,7 @@
     const bottomHandle = block.querySelector(".resize-handle.bottom");
 
     const startPointerOp = (mode, downEvent) => {
+      if (activePointerDrag) return;
       if (downEvent.button !== 0 && downEvent.pointerType !== "touch") return;
       if (downEvent.target.closest("input, button, .event-quick-actions")) return;
 
@@ -3120,6 +3366,7 @@
       if (isTouch && !isAlreadySelected) {
         if (mode !== "move") return;
 
+        const tapPointerId = downEvent.pointerId;
         const tapStartX = downEvent.clientX;
         const tapStartY = downEvent.clientY;
         let movedByScroll = false;
@@ -3127,31 +3374,39 @@
         const cleanupTap = () => {
           window.removeEventListener("pointermove", onTapMove);
           window.removeEventListener("pointerup", onTapUp);
-          window.removeEventListener("pointercancel", cleanupTap);
+          window.removeEventListener("pointercancel", onTapCancel);
         };
 
         const onTapMove = (mv) => {
+          if (mv.pointerId !== tapPointerId) return;
           if (Math.abs(mv.clientY - tapStartY) > 8 || Math.abs(mv.clientX - tapStartX) > 8) {
             movedByScroll = true;
             cleanupTap();
           }
         };
 
-        const onTapUp = () => {
+        const onTapUp = (up) => {
+          if (up.pointerId !== tapPointerId) return;
           cleanupTap();
           if (!movedByScroll) {
             selectEventBlock(ev.id);
           }
         };
 
+        const onTapCancel = (cancelEv) => {
+          if (cancelEv.pointerId !== tapPointerId) return;
+          cleanupTap();
+        };
+
         window.addEventListener("pointermove", onTapMove);
         window.addEventListener("pointerup", onTapUp);
-        window.addEventListener("pointercancel", cleanupTap);
+        window.addEventListener("pointercancel", onTapCancel);
         return;
       }
 
       downEvent.stopPropagation();
 
+      const activePointerId = downEvent.pointerId;
       const startClientX = downEvent.clientX;
       const startClientY = downEvent.clientY;
       const origStart = ev.startMin;
@@ -3164,6 +3419,7 @@
       let previewVisualEnd = ev.visualEndMin;
       let previewHasEnd = origHasEnd;
       let droppingToDock = null;
+      let lastMoveSig = "";
       const dockGhostRef = { current: null };
 
       activePointerDrag = true;
@@ -3178,6 +3434,7 @@
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
       };
 
       const clearCascadePreview = () => {
@@ -3203,6 +3460,7 @@
       };
 
       const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== activePointerId) return;
         const dy = moveEvent.clientY - startClientY;
         const dx = Math.abs(moveEvent.clientX - startClientX);
 
@@ -3232,7 +3490,10 @@
             previewVisualEnd = ev.visualEndMin;
           } else {
             const origD = toDisplayMin(origStart);
-            const nextD = clamp(origD + deltaMin, 0, 1440 - origVisualDur);
+            const maxVisibleD = prefs.earlyCollapsed
+              ? Math.max(0, 1440 - earlyEndMin + earlyStartMin - origVisualDur)
+              : 1440 - origVisualDur;
+            const nextD = clamp(origD + deltaMin, 0, maxVisibleD);
             const rawStart = fromDisplayMin(nextD);
             if (rawStart >= earlyEndMin && rawStart + origVisualDur > 1440) {
               previewStart = 1440 - origVisualDur;
@@ -3253,7 +3514,12 @@
           const localMinBound = origStart >= earlyEndMin ? earlyEndMin : minBound;
           previewStart = clamp(origStart + deltaMin, localMinBound, ceiling - (prefs.snapMin || 15));
           previewVisualEnd = ceiling;
+          previewHasEnd = true;
         }
+
+        const nextMoveSig = `${previewStart}|${previewHasEnd ? 1 : 0}|${previewVisualEnd}|${droppingToDock || ""}|${leavingTimeline ? 1 : 0}`;
+        if (nextMoveSig === lastMoveSig) return;
+        lastMoveSig = nextMoveSig;
 
         const visualStart =
           prefs.earlyCollapsed && previewStart >= earlyStartMin && previewStart < earlyEndMin
@@ -3281,7 +3547,10 @@
         updateCascadePreview(previewStart, previewHasEnd, previewVisualEnd, leavingTimeline);
       };
 
-      const onCancel = () => {
+      const onCancel = (cancelEvent) => {
+        if (cancelEvent && cancelEvent.pointerId !== undefined && cancelEvent.pointerId !== activePointerId) {
+          return;
+        }
         activePointerDrag = false;
         cleanupListeners();
         block.classList.remove("is-dragging");
@@ -3291,7 +3560,10 @@
         scheduleFlushPendingRealtime();
       };
 
-      const onUp = async () => {
+      const onUp = async (upEvent) => {
+        if (upEvent && upEvent.pointerId !== undefined && upEvent.pointerId !== activePointerId) {
+          return;
+        }
         activePointerDrag = false;
         cleanupListeners();
         block.classList.remove("is-dragging");
@@ -3303,7 +3575,7 @@
             if (isTouch && mode === "move") {
               openEventModal(ev.id);
             } else {
-              renderEvents();
+              selectEventBlock(ev.id);
             }
             return;
           }
@@ -3315,9 +3587,9 @@
           if (droppingToDock) {
             await commitScheduleTimeChange(ev, null, null, {
               customStartIso: null,
-              customEndIso: null
+              customEndIso: null,
+              successToast: { msg: "시간 미정 목록으로 옮겼습니다.", icon: "📥" }
             });
-            showToast("시간 미정 목록으로 옮겼습니다.", "📥");
             return;
           }
 
@@ -3345,6 +3617,7 @@
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
     };
 
     topHandle.addEventListener("pointerdown", (e) => startPointerOp("resize-top", e));
@@ -3409,8 +3682,9 @@
         return;
       }
 
-      if (e.button !== 0) return;
+      if (activePointerDrag || e.button !== 0) return;
 
+      const activePointerId = e.pointerId;
       const gridRect = el.timelineGrid.getBoundingClientRect();
       const startY = e.clientY - gridRect.top;
       const earlyEndMin = getEarlyEndMin();
@@ -3437,24 +3711,47 @@
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
         el.ghostPreview.classList.add("hidden");
       };
 
       const onMove = (mv) => {
+        if (mv.pointerId !== activePointerId) return;
         if (Math.abs(mv.clientY - e.clientY) > 6) dragged = true;
         if (!dragged) return;
         const y = mv.clientY - el.timelineGrid.getBoundingClientRect().top;
-        const hoveredMin = clamp(snap(yToMin(y)), zoneMin, zoneMax);
+        let dPos;
+        if (!prefs.earlyCollapsed) {
+          dPos = y / prefs.pxPerMin;
+        } else {
+          const dCollapseStart = getCollapseStartDisplayMin();
+          const collapsedTop = dCollapseStart * prefs.pxPerMin;
+          if (y < collapsedTop) {
+            dPos = y / prefs.pxPerMin;
+          } else {
+            const collapsedBottom = collapsedTop + COLLAPSED_EARLY_HEIGHT;
+            const ratio = clamp((y - collapsedTop) / Math.max(1, collapsedBottom - collapsedTop), 0, 1);
+            dPos = dCollapseStart + ratio * (1440 - dCollapseStart);
+          }
+        }
+        const daySpan = 1440 - earlyEndMin;
+        const rawMin =
+          anchorMin >= earlyEndMin
+            ? earlyEndMin + clamp(dPos, 0, daySpan)
+            : clamp(dPos - daySpan, 0, earlyEndMin);
+        const hoveredMin = clamp(snap(rawMin), zoneMin, zoneMax);
         curStartMin = Math.min(anchorMin, hoveredMin);
         curEndMin = clamp(Math.max(anchorMin, hoveredMin) + step, curStartMin + step, zoneMax);
         updateGhost();
       };
 
-      const onCancel = () => {
+      const onCancel = (cancelEv) => {
+        if (cancelEv && cancelEv.pointerId !== undefined && cancelEv.pointerId !== activePointerId) return;
         cleanup();
       };
 
-      const onUp = () => {
+      const onUp = (upEv) => {
+        if (upEv && upEv.pointerId !== undefined && upEv.pointerId !== activePointerId) return;
         cleanup();
 
         if (!dragged) {
@@ -3467,6 +3764,7 @@
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
     });
 
     // 모바일/터치 점선 박스(touchDraftSlot): 다시 터치해 끌면 시간 늘리기, 그냥 탭하면 일정 생성 모달 열기
@@ -3531,13 +3829,26 @@
       }
     });
 
+    let lastDropGhostKey = "";
+    const getDropY = (clientY) => {
+      let y = clientY - el.timelineGrid.getBoundingClientRect().top;
+      if (prefs.earlyCollapsed) {
+        y = Math.min(y, Math.max(0, getCollapseStartDisplayMin() * prefs.pxPerMin - 1));
+      }
+      return y;
+    };
+
     el.timelineScroll.addEventListener("dragover", (e) => {
       if (!activeHtmlDragPayload) return;
       e.preventDefault();
+      if (touchDraftSlot) clearTouchDraftSlot();
       const span = Math.max(15, activeHtmlDragPayload.durationMin || getDefaultDurationMin());
-      const y = e.clientY - el.timelineGrid.getBoundingClientRect().top;
-      const dropStart = clamp(snap(yToMin(y)), getTimelineMinBound(), 1440 - span);
+      const dropStart = clamp(snap(yToMin(getDropY(e.clientY))), getTimelineMinBound(), 1440 - span);
       const dropEnd = dropStart + span;
+      const ghostKey = `${activeHtmlDragPayload.id || activeHtmlDragPayload.title}|${dropStart}|${span}`;
+      if (ghostKey === lastDropGhostKey) return;
+      lastDropGhostKey = ghostKey;
+
       const top = minToY(dropStart);
       const h = Math.max(24, endMinToY(dropEnd, dropStart) - top);
 
@@ -3552,12 +3863,14 @@
 
     el.timelineScroll.addEventListener("dragleave", (e) => {
       if (!el.timelineScroll.contains(e.relatedTarget)) {
+        lastDropGhostKey = "";
         el.ghostPreview.classList.add("hidden");
       }
     });
 
     el.timelineScroll.addEventListener("drop", async (e) => {
       e.preventDefault();
+      lastDropGhostKey = "";
       el.ghostPreview.classList.add("hidden");
       let payload = activeHtmlDragPayload;
       if (!payload) {
@@ -3571,8 +3884,7 @@
       activeHtmlDragPayload = null;
 
       const span = Math.max(15, payload.durationMin || getDefaultDurationMin());
-      const y = e.clientY - el.timelineGrid.getBoundingClientRect().top;
-      const dropStart = clamp(snap(yToMin(y)), getTimelineMinBound(), 1440 - span);
+      const dropStart = clamp(snap(yToMin(getDropY(e.clientY))), getTimelineMinBound(), 1440 - span);
       const dropEnd = payload.durationMin > 0 ? Math.min(1440, dropStart + payload.durationMin) : null;
 
       try {
@@ -3681,9 +3993,9 @@
         if (item) {
           await commitScheduleTimeChange(item, null, null, {
             customStartIso: null,
-            customEndIso: null
+            customEndIso: null,
+            successToast: { msg: "미배치 목록으로 옮겼습니다.", icon: "📥" }
           });
-          showToast("미배치 목록으로 옮겼습니다.", "📥");
         }
       }
     });
@@ -3722,9 +4034,10 @@
     if (!ev) return;
     const nowMin = clamp(getNowKstMinutes(), getTimelineMinBound(), 1425);
     const dur = ev.hasEndAt && ev.endMin !== null ? Math.max(15, ev.endMin - ev.startMin) : getDefaultDurationMin();
-    const nextEnd = Math.min(1440, nowMin + dur);
-    await commitScheduleTimeChange(ev, nowMin, nextEnd);
-    showToast(`'${ev.title}' 일정을 지금 바로 시작합니다!`, "▶");
+    const nextEnd = ev.type === "reminder" ? null : Math.min(1440, nowMin + dur);
+    await commitScheduleTimeChange(ev, nowMin, nextEnd, {
+      successToast: { msg: `'${ev.title}' 일정을 지금 바로 시작합니다!`, icon: "▶" }
+    });
   }
 
   function updateIslandRing(pct, strokeColor) {
@@ -3963,7 +4276,7 @@
       el.nowStartNowBtn.onclick = (e) => { e.stopPropagation(); startScheduleNow(nextEv); };
       el.nowJumpBtn.onclick = (e) => { e.stopPropagation(); jumpToSchedule(nextEv); };
     } else {
-      const completable = schedules.filter((e) => e.type === "task");
+      const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
       const doneCnt = completable.filter((e) => e.done).length;
       const donePct = completable.length ? Math.round((doneCnt / completable.length) * 100) : 100;
 
@@ -4011,10 +4324,10 @@
     if (activeEv && upNextEv) {
       el.islandNextInfo.innerHTML = `<span>다음 · <strong>${escapeHtml(upNextEv.title)}</strong></span><span>${minToTimeStr(upNextEv.startMin)}</span>`;
     } else if (!activeEv && nextEv) {
-      const remainCnt = schedules.filter((e) => e.type === "task" && !e.done).length;
+      const remainCnt = schedules.filter((e) => e.type === "task" && !e.done && !PlannerAPI.isScheduleSkipped(e)).length;
       el.islandNextInfo.innerHTML = `<span>오늘 남은 미완료 할 일</span><span>${remainCnt}건</span>`;
     } else {
-      const completable = schedules.filter((e) => e.type === "task");
+      const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
       const doneCnt = completable.filter((e) => e.done).length;
       el.islandNextInfo.innerHTML = `<span>이후 예정된 일정 없음</span><span>할 일 ${completable.length}건 중 ${doneCnt}건 완료</span>`;
     }
@@ -4024,9 +4337,17 @@
         (e) =>
           e.type === "reminder" &&
           !e.done &&
+          !PlannerAPI.isScheduleSkipped(e) &&
           !activeIdSet.has(e.id) &&
           (!isToday || !e.hasStartAt || e.startMin >= nowMin)
-      ) || schedules.find((e) => e.type === "reminder" && !e.done && !activeIdSet.has(e.id));
+      ) ||
+      schedules.find(
+        (e) =>
+          e.type === "reminder" &&
+          !e.done &&
+          !PlannerAPI.isScheduleSkipped(e) &&
+          !activeIdSet.has(e.id)
+      );
 
     if (remEv) {
       el.islandReminderInfo.classList.remove("hidden");
@@ -4040,7 +4361,9 @@
       el.islandReminderInfo.onclick = null;
     }
 
-    alignDynamicIsland();
+    if (el.nowBanner?.classList.contains("is-expanded")) {
+      alignDynamicIsland();
+    }
   }
 
   /* -------------------- 우측 요약 & 위젯 -------------------- */
@@ -4116,7 +4439,7 @@
     const windowStart = isToday ? nowMin : 0;
 
     for (const s of schedules) {
-      if (!s.hasStartAt || s.type === "reminder") continue;
+      if (!s.hasStartAt || s.type === "reminder" || PlannerAPI.isScheduleSkipped(s)) continue;
       const start = s.startMin;
       const end = s.hasEndAt && s.endMin !== null ? Math.max(start, s.endMin) : Math.min(1440, start + getDefaultDurationMin());
       const dur = Math.max(0, end - start);
@@ -4139,14 +4462,13 @@
 
     let freeMin = 0;
     if (!isPastDay) {
-      const busyRemain = mergeIntervalsDuration(remainIntervals);
-      if (isToday) {
-        freeMin = Math.max(0, 1440 - nowMin - busyRemain);
-      } else {
-        const earlyCollapsedSpan = prefs.earlyCollapsed ? Math.max(0, getEarlyEndMin() - getEarlyStartMin()) : 0;
-        const activeDayWindow = Math.max(60, 1440 - earlyCollapsedSpan);
-        freeMin = Math.max(0, activeDayWindow - busyRemain);
+      if (!isToday && prefs.earlyCollapsed) {
+        const es = getEarlyStartMin();
+        const ee = getEarlyEndMin();
+        if (ee > es) remainIntervals.push([es, ee]);
       }
+      const busyRemain = mergeIntervalsDuration(remainIntervals);
+      freeMin = Math.max(0, 1440 - windowStart - busyRemain);
     }
 
     el.timeBudgetSummary.innerHTML = `
@@ -4165,6 +4487,21 @@
     `;
   }
 
+  function renderPomodoroTick() {
+    const totalSec = Math.max(1, pomoState.durationSec);
+    const doneRatio = clamp(Math.round(((totalSec - pomoState.remainingSec) / totalSec) * 100), 0, 100);
+    if (el.pomoTimeReadout) {
+      el.pomoTimeReadout.textContent = formatPomoClock(pomoState.remainingSec);
+    }
+    if (el.pomoProgressFill) {
+      el.pomoProgressFill.style.width = `${doneRatio}%`;
+    }
+    if (pomoState.isRunning && el.nowRemaining) {
+      const pomoEmoji = pomoState.mode === "break" ? "☕" : "🍅";
+      el.nowRemaining.textContent = `${pomoEmoji} ${formatPomoClock(pomoState.remainingSec)}`;
+    }
+  }
+
   function renderPomodoroWidget() {
     if (!el.widgetPomodoro) return;
 
@@ -4176,7 +4513,9 @@
     if (el.pomoTargetSelect) {
       const nowMin = getNowKstMinutes();
       const isToday = isViewingToday();
-      const candidates = schedules.filter((s) => s.type !== "reminder" && !isEffectiveDone(s));
+      const candidates = schedules.filter(
+        (s) => s.type !== "reminder" && !isEffectiveDone(s) && !PlannerAPI.isScheduleSkipped(s)
+      );
       const activeNowEv = isToday
         ? candidates.find((s) => {
             if (!s.hasStartAt) return false;
@@ -4189,37 +4528,61 @@
         const selectedCandidate = selectedEventId ? candidates.find((s) => s.id === selectedEventId) : null;
         if (selectedCandidate) {
           pomoState.targetScheduleId = selectedCandidate.id;
+          pomoState.targetScheduleTitle = selectedCandidate.title || "";
         } else if (activeNowEv) {
           pomoState.targetScheduleId = activeNowEv.id;
+          pomoState.targetScheduleTitle = activeNowEv.title || "";
         }
       }
 
-      if (pomoState.targetScheduleId && !findItemById(pomoState.targetScheduleId)) {
+      const foundTarget = pomoState.targetScheduleId ? findItemById(pomoState.targetScheduleId) : null;
+      if (foundTarget) {
+        pomoState.targetScheduleTitle = foundTarget.title || pomoState.targetScheduleTitle || "";
+      } else if (pomoState.targetScheduleId && !pomoState.isRunning) {
         pomoState.targetScheduleId = "";
+        pomoState.targetScheduleTitle = "";
       }
 
-      el.pomoTargetSelect.innerHTML = `<option value="">🎯 자유 집중 (일정 미지정)</option>`;
-      for (const item of candidates) {
-        const opt = document.createElement("option");
-        opt.value = item.id;
-        const prefix = activeNowEv?.id === item.id ? "▶ [진행 중] " : item.hasStartAt ? `${minToTimeStr(item.startMin)} ` : "";
-        opt.textContent = `${prefix}${item.title}`;
-        el.pomoTargetSelect.appendChild(opt);
-      }
-      if (pomoState.targetScheduleId) {
-        const alreadyIn = candidates.some((c) => c.id === pomoState.targetScheduleId);
-        if (!alreadyIn) {
-          const fallbackItem = findItemById(pomoState.targetScheduleId);
-          if (fallbackItem) {
+      if (document.activeElement !== el.pomoTargetSelect) {
+        const needsFallback =
+          Boolean(pomoState.targetScheduleId) &&
+          !candidates.some((c) => c.id === pomoState.targetScheduleId);
+        const fallbackLabel = needsFallback
+          ? foundTarget
+            ? `${foundTarget.done ? "✓ " : ""}${foundTarget.title}`
+            : `🔒 ${pomoState.targetScheduleTitle || "집중 중인 일정"}`
+          : "";
+        const optionsSig =
+          candidates
+            .map(
+              (item) =>
+                `${item.id}:${activeNowEv?.id === item.id ? 1 : 0}:${item.hasStartAt ? item.startMin : "n"}:${item.title}`
+            )
+            .join("|") + `||${pomoState.targetScheduleId}|${fallbackLabel}`;
+
+        if (el.pomoTargetSelect.dataset.optionsSig !== optionsSig) {
+          el.pomoTargetSelect.dataset.optionsSig = optionsSig;
+          el.pomoTargetSelect.innerHTML = `<option value="">🎯 자유 집중 (일정 미지정)</option>`;
+          for (const item of candidates) {
             const opt = document.createElement("option");
-            opt.value = fallbackItem.id;
-            opt.textContent = `${fallbackItem.done ? "✓ " : ""}${fallbackItem.title}`;
+            opt.value = item.id;
+            const prefix =
+              activeNowEv?.id === item.id
+                ? "▶ [진행 중] "
+                : item.hasStartAt
+                  ? `${minToTimeStr(item.startMin)} `
+                  : "";
+            opt.textContent = `${prefix}${item.title}`;
+            el.pomoTargetSelect.appendChild(opt);
+          }
+          if (needsFallback) {
+            const opt = document.createElement("option");
+            opt.value = pomoState.targetScheduleId;
+            opt.textContent = fallbackLabel;
             el.pomoTargetSelect.appendChild(opt);
           }
         }
-        el.pomoTargetSelect.value = pomoState.targetScheduleId;
-      } else {
-        el.pomoTargetSelect.value = "";
+        el.pomoTargetSelect.value = pomoState.targetScheduleId || "";
       }
     }
 
@@ -4278,17 +4641,21 @@
     const wasBreak = pomoState.mode === "break";
     const targetEv = pomoState.targetScheduleId ? findItemById(pomoState.targetScheduleId) : null;
 
+    let todaySessionsCount = widgetsState.pomodoroStats?.sessions || 0;
     if (!wasBreak) {
       const todayKey = PlannerAPI.todayKst();
       if (todayKey === currentDate) {
         if (!widgetsState.pomodoroStats) widgetsState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
         widgetsState.pomodoroStats.sessions += 1;
         widgetsState.pomodoroStats.totalMinutes += completedMin;
+        todaySessionsCount = widgetsState.pomodoroStats.sessions;
         PlannerAPI.saveWidgetsState(currentDate, widgetsState);
       } else {
         const todayWidgetState = PlannerAPI.loadWidgetsState(todayKey);
+        if (!todayWidgetState.pomodoroStats) todayWidgetState.pomodoroStats = { sessions: 0, totalMinutes: 0 };
         todayWidgetState.pomodoroStats.sessions += 1;
         todayWidgetState.pomodoroStats.totalMinutes += completedMin;
+        todaySessionsCount = todayWidgetState.pomodoroStats.sessions;
         PlannerAPI.saveWidgetsState(todayKey, todayWidgetState);
       }
     }
@@ -4299,7 +4666,11 @@
       showSystemNotification(
         wasBreak ? "☕ 휴식 타이머 종료" : `🍅 ${completedMin}분 집중 완료!`,
         {
-          body: targetEv ? `집중 대상: ${targetEv.title}` : wasBreak ? "다시 집중을 시작할 준비가 되었습니다." : "잠시 휴식을 취하거나 완료를 체크하세요.",
+          body: targetEv
+            ? `집중 대상: ${targetEv.title}`
+            : wasBreak
+              ? "다시 집중을 시작할 준비가 되었습니다."
+              : "잠시 휴식을 취하거나 완료를 체크하세요.",
           tag: `pomo_${Date.now()}`
         }
       );
@@ -4316,7 +4687,7 @@
         }
       });
     } else if (!wasBreak) {
-      showToast(`🍅 ${completedMin}분 집중 완료! (${widgetsState.pomodoroStats.sessions}세션 누적)`, "🍅", {
+      showToast(`🍅 ${completedMin}분 집중 완료! (${todaySessionsCount}세션 누적)`, "🍅", {
         durationMs: 6500,
         action: {
           label: "☕ 5분 휴식",
@@ -4343,8 +4714,7 @@
     }
     if (remain !== pomoState.remainingSec) {
       pomoState.remainingSec = remain;
-      renderPomodoroWidget();
-      renderNowState();
+      renderPomodoroTick();
     }
   }
 
@@ -4422,7 +4792,9 @@
 
     const list = widgetsState.mitList || [];
     const linkedIds = new Set(list.map((m) => m.scheduleId).filter(Boolean));
-    const candidates = schedules.filter((s) => s.type !== "reminder" && !isEffectiveDone(s) && !linkedIds.has(s.id));
+    const candidates = schedules.filter(
+      (s) => s.type !== "reminder" && !isEffectiveDone(s) && !PlannerAPI.isScheduleSkipped(s) && !linkedIds.has(s.id)
+    );
 
     el.mitQuickPickTray.innerHTML = "";
     if (!candidates.length) {
@@ -4547,7 +4919,8 @@
       });
 
       if (linkedBtn && linked) {
-        linkedBtn.addEventListener("click", () => {
+        linkedBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
           jumpToSchedule(linked);
         });
       }
@@ -4746,8 +5119,8 @@
     }
   }
 
-  function renderRightWidgets() {
-    const completable = schedules.filter((e) => e.type === "task");
+  function renderSummaryWidget(todayStr = PlannerAPI.todayKst(), nowMin = getNowKstMinutes()) {
+    const completable = schedules.filter((e) => e.type === "task" && !PlannerAPI.isScheduleSkipped(e));
     const doneCount = completable.filter((e) => e.done).length;
     const remainCount = completable.length - doneCount;
     const pct = completable.length ? Math.round((doneCount / completable.length) * 100) : 0;
@@ -4757,8 +5130,6 @@
     el.statDoneCount.textContent = `${doneCount}개`;
     el.statRemainingCount.textContent = `${remainCount}개`;
 
-    const todayStr = PlannerAPI.todayKst();
-    const nowMin = getNowKstMinutes();
     renderTimeBudgetSummary(todayStr, nowMin);
 
     const statsByType = {
@@ -4766,6 +5137,7 @@
       reminder: { total: 0, done: 0 }
     };
     for (const s of schedules) {
+      if (PlannerAPI.isScheduleSkipped(s)) continue;
       const bucket = statsByType[s.type];
       if (!bucket) continue;
       bucket.total += 1;
@@ -4797,6 +5169,10 @@
       breakdownFrag.appendChild(row);
     }
     el.typeBreakdownBars.appendChild(breakdownFrag);
+  }
+
+  function renderRightWidgets() {
+    renderSummaryWidget();
 
     renderPomodoroWidget();
     renderMitWidget();
@@ -4820,6 +5196,8 @@
     }
 
     for (const yt of list) {
+      const safeUrl = sanitizeHttpUrl(yt.url);
+      const durMin = Math.max(5, Number(yt.durationMin) || 30);
       const card = document.createElement("div");
       card.className = `yt-card ${yt.done ? "is-done" : ""}`;
       card.draggable = true;
@@ -4829,9 +5207,9 @@
           <div class="yt-title">${escapeHtml(yt.title)}</div>
         </div>
         <div class="yt-card-bottom">
-          <span>${yt.durationMin}분</span>
+          <span>${durMin}분</span>
           <div class="dock-card-actions">
-            ${yt.url ? `<a href="${escapeAttr(yt.url)}" target="_blank" rel="noopener" class="mini-btn yt-link">열기</a>` : ""}
+            ${safeUrl ? `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="mini-btn yt-link">열기</a>` : ""}
             <button type="button" class="mini-btn schedule-yt-btn" title="일정으로 등록">📅</button>
             <button type="button" class="mini-btn del del-yt-btn">✕</button>
           </div>
@@ -4845,17 +5223,17 @@
       });
 
       card.querySelector(".schedule-yt-btn").addEventListener("click", async () => {
-        const startMin = findNextAvailableSlot(yt.durationMin);
+        const startMin = findNextAvailableSlot(durMin);
         try {
           await createScheduleAndRecord(
             {
               date: currentDate,
               start_at: PlannerAPI.kstMinutesToIso(currentDate, startMin),
-              end_at: PlannerAPI.kstMinutesToIso(currentDate, Math.min(1440, startMin + yt.durationMin)),
+              end_at: PlannerAPI.kstMinutesToIso(currentDate, Math.min(1440, startMin + durMin)),
               title: `📺 ${yt.title}`,
               type: "schedule",
               source: "app",
-              memo: yt.url || ""
+              memo: safeUrl || ""
             },
             `${minToTimeStr(startMin)}에 유튜브 일정을 등록했습니다.`
           );
@@ -4875,8 +5253,8 @@
           kind: "youtube",
           id: yt.id,
           title: `📺 ${yt.title}`,
-          durationMin: yt.durationMin,
-          url: yt.url || ""
+          durationMin: durMin,
+          url: safeUrl || ""
         };
         e.dataTransfer.setData("text/plain", JSON.stringify(activeHtmlDragPayload));
       });
@@ -5123,9 +5501,17 @@
     syncCustomTimePickerUi();
   }
 
+  function closeEventModal() {
+    closeSnapTimePopover();
+    el.eventModal?.classList.add("hidden");
+    scheduleFlushPendingRealtime();
+  }
+
   function renderModalUntimedPicker(defaultStartMin, defaultEndMin) {
     if (!el.modalUntimedPicker || !el.modalUntimedChips) return;
-    const pending = schedules.filter((s) => !s.hasStartAt && !s.done);
+    const pending = schedules.filter(
+      (s) => !s.hasStartAt && !isEffectiveDone(s) && !PlannerAPI.isScheduleSkipped(s)
+    );
     if (!pending.length) {
       el.modalUntimedPicker.classList.add("hidden");
       el.modalUntimedChips.innerHTML = "";
@@ -5147,19 +5533,16 @@
           ? PlannerAPI.hhmmToMinutes(el.editEnd.value) ?? defaultEndMin
           : null;
         const finalEnd =
-          item.type === "reminder"
+          item.type === "reminder" || !el.editHasEndCheck.checked
             ? null
             : pickedEndRaw !== null && pickedEndRaw > pickedStart
               ? Math.min(1440, pickedEndRaw)
               : Math.min(1440, pickedStart + getDefaultDurationMin());
 
-        el.eventModal.classList.add("hidden");
-        try {
-          await commitScheduleTimeChange(item, pickedStart, finalEnd);
-          showToast(`${minToTimeStr(pickedStart)}에 "${item.title}" 배치됨`, "📥");
-        } finally {
-          scheduleFlushPendingRealtime();
-        }
+        closeEventModal();
+        await commitScheduleTimeChange(item, pickedStart, finalEnd, {
+          successToast: { msg: `${minToTimeStr(pickedStart)}에 "${item.title}" 배치됨`, icon: "📥" }
+        });
       });
       el.modalUntimedChips.appendChild(chip);
     }
@@ -5317,8 +5700,9 @@
   }
 
   function showSystemNotification(title, options) {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.ready
+    if ("serviceWorker" in navigator && typeof navigator.serviceWorker.getRegistration === "function") {
+      navigator.serviceWorker
+        .getRegistration()
         .then((reg) => {
           if (reg && typeof reg.showNotification === "function") {
             return reg.showNotification(title, {
@@ -5351,7 +5735,7 @@
 
     const nowMin = getNowKstMinutes();
     for (const ev of schedules) {
-      if (!ev || isEffectiveDone(ev) || !ev.hasStartAt) continue;
+      if (!ev || isEffectiveDone(ev) || PlannerAPI.isScheduleSkipped(ev) || !ev.hasStartAt) continue;
       const diff = nowMin - ev.startMin;
       if (diff < 0 || diff > 2) continue;
 
@@ -5825,13 +6209,19 @@
 
     el.applyRoutinesNowBtn?.addEventListener("click", async () => {
       try {
-        let added = await PlannerAPI.applyRoutinesForDate(currentDate, { includePast: false });
+        let added = await PlannerAPI.applyRoutinesForDate(currentDate, {
+          includePast: false,
+          force: true
+        });
         if (added === 0 && currentDate === PlannerAPI.todayKst()) {
           const includePast = window.confirm(
             "현재 시각 이후에 새로 반영할 루틴이 없습니다. 이미 지난 시간의 오늘 루틴도 포함해 반영할까요?"
           );
           if (includePast) {
-            added = await PlannerAPI.applyRoutinesForDate(currentDate, { includePast: true });
+            added = await PlannerAPI.applyRoutinesForDate(currentDate, {
+              includePast: true,
+              force: true
+            });
           }
         }
         if (added > 0) {
@@ -6055,8 +6445,9 @@
       undoLastAction();
     });
 
-    el.syncNowBtn.addEventListener("click", () => {
-      loadDay(currentDate, false).then(() => showToast("일정을 새로고침했습니다.", "🔄"));
+    el.syncNowBtn.addEventListener("click", async () => {
+      const ok = await loadDay(currentDate, false);
+      if (ok) showToast("일정을 새로고침했습니다.", "🔄");
     });
 
     const compactBar = el.nowBanner.querySelector(".island-compact");
@@ -6086,14 +6477,20 @@
       }
     });
     el.nowBanner.addEventListener("focusin", alignDynamicIsland);
-    window.addEventListener("resize", alignDynamicIsland);
+    window.addEventListener("resize", () => {
+      if (islandAlignRafId) cancelAnimationFrame(islandAlignRafId);
+      islandAlignRafId = requestAnimationFrame(() => {
+        islandAlignRafId = null;
+        alignDynamicIsland();
+      });
+    });
     document.addEventListener("pointerdown", (e) => {
       if (el.nowBanner.classList.contains("is-expanded") && !el.nowBanner.contains(e.target)) {
         setIslandExpanded(false);
       }
     });
     document.addEventListener("click", (e) => {
-      if (!el.nowBanner.contains(e.target)) {
+      if (el.nowBanner.classList.contains("is-expanded") && !el.nowBanner.contains(e.target)) {
         setIslandExpanded(false);
       }
     });
@@ -6150,8 +6547,10 @@
     // 좌측 시간 미정 할 일 추가
     el.addStagedForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (el.addStagedForm.dataset.submitting === "1") return;
       const title = el.newStagedTitle.value.trim();
       if (!title) return;
+      el.addStagedForm.dataset.submitting = "1";
       try {
         el.newStagedTitle.value = "";
         await createScheduleAndRecord(
@@ -6167,7 +6566,10 @@
           "시간 미정 할 일을 등록했습니다."
         );
       } catch (err) {
+        el.newStagedTitle.value = title;
         showToast(`등록 실패: ${err.message}`, "⚠️");
+      } finally {
+        el.addStagedForm.dataset.submitting = "";
       }
     });
 
@@ -6175,6 +6577,7 @@
     el.pomoTargetSelect?.addEventListener("change", (e) => {
       const val = e.target.value;
       pomoState.targetScheduleId = val;
+      pomoState.targetScheduleTitle = val ? findItemById(val)?.title || "" : "";
       pomoState.targetManualEmpty = !val;
     });
     el.pomoPresetRow?.querySelectorAll(".pomo-preset-chip").forEach((btn) => {
@@ -6251,11 +6654,17 @@
       e.preventDefault();
       const title = el.newYtTitle.value.trim();
       if (!title) return;
+      const rawUrl = el.newYtUrl.value.trim();
+      const safeUrl = sanitizeHttpUrl(rawUrl);
+      if (rawUrl && !safeUrl) {
+        showToast("http:// 또는 https:// 링크만 등록할 수 있습니다.", "⚠️");
+        return;
+      }
       widgetsState.youtubeList.unshift({
         id: PlannerAPI.uid("yt"),
         title,
-        url: el.newYtUrl.value.trim(),
-        durationMin: Number(el.newYtDuration.value),
+        url: safeUrl,
+        durationMin: Math.max(5, Number(el.newYtDuration.value) || 30),
         done: false
       });
       PlannerAPI.saveWidgetsState(currentDate, widgetsState);
@@ -6266,8 +6675,18 @@
 
     el.dailyMemo.addEventListener("input", (e) => {
       widgetsState.memo = e.target.value;
-      PlannerAPI.saveWidgetsState(currentDate, widgetsState);
+      memoSavePendingDate = currentDate;
+      clearTimeout(memoSaveTimer);
+      memoSaveTimer = setTimeout(() => {
+        flushMemoSave();
+      }, 300);
       el.memoSavedHint.textContent = `로컬 저장 (${minToTimeStr(getNowKstMinutes())})`;
+    });
+    el.dailyMemo.addEventListener("blur", () => {
+      flushMemoSave();
+    });
+    window.addEventListener("beforeunload", () => {
+      flushMemoSave();
     });
 
     setupWidgetOrder();
@@ -6447,6 +6866,7 @@
 
     el.eventForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (el.eventForm.dataset.submitting === "1") return;
       const id = el.editEventId.value;
       const isBacklog = Boolean(el.editBacklogCheck?.checked);
       const dateVal = isBacklog ? null : el.editDate.value || currentDate;
@@ -6467,8 +6887,8 @@
 
         if (!isReminder && el.editHasEndCheck.checked && el.editEnd.value) {
           const endMin = PlannerAPI.hhmmToMinutes(el.editEnd.value);
-          if (endMin < startMin) {
-            showToast("종료 시각은 시작 시각보다 빠를 수 없습니다.");
+          if (endMin === null || endMin <= startMin) {
+            showToast("종료 시각은 시작 시각보다 뒤여야 합니다.");
             return;
           }
           endAt = PlannerAPI.kstMinutesToIso(dateVal, endMin);
@@ -6482,6 +6902,7 @@
           ? el.editDone.checked
           : Boolean(prevEv?.done);
 
+      const memoVal = doneVal ? PlannerAPI.clearSkipMemo(el.editMemo.value) : el.editMemo.value;
       const payload = {
         date: dateVal,
         title: titleVal,
@@ -6489,10 +6910,13 @@
         start_at: startAt,
         end_at: endAt,
         done: doneVal,
-        memo: el.editMemo.value
+        memo: memoVal
       };
 
-      el.eventModal.classList.add("hidden");
+      const submitBtn = el.eventForm.querySelector('button[type="submit"]');
+      el.eventForm.dataset.submitting = "1";
+      if (submitBtn) submitBtn.disabled = true;
+
       try {
         if (id) {
           const dateHint = prevEv ? prevEv.date : currentDate;
@@ -6530,6 +6954,7 @@
               }
             });
           }
+          closeEventModal();
           showUndoToast(isBacklog ? "나중에 할 일을 수정했습니다." : "일정을 수정했습니다.", "✏️", editUndoEntry);
         } else {
           await createScheduleAndRecord(
@@ -6539,11 +6964,13 @@
             },
             isBacklog ? `'${titleVal}'을(를) 나중에 할 일에 등록했습니다.` : "새 일정을 등록했습니다."
           );
+          closeEventModal();
         }
       } catch (err) {
         showToast(`저장 실패: ${err.message}`, "⚠️");
       } finally {
-        scheduleFlushPendingRealtime();
+        el.eventForm.dataset.submitting = "";
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
 
@@ -6551,12 +6978,8 @@
       const id = el.editEventId.value;
       if (!id) return;
       const target = findItemById(id);
-      el.eventModal.classList.add("hidden");
-      try {
-        await deleteScheduleById(id, { targetDate: target ? target.date ?? null : undefined });
-      } finally {
-        scheduleFlushPendingRealtime();
-      }
+      closeEventModal();
+      await deleteScheduleById(id, { targetDate: target ? target.date ?? null : undefined });
     });
 
     // 빠른 블록 프리셋 편집 & 통합 설정 모달 열기
@@ -6625,13 +7048,22 @@
       el.sbLoginBtn.disabled = true;
       el.sbLoginBtn.textContent = "로그인 중...";
       try {
+        const hadListener = authListenerBound;
         supabaseSession = await PlannerAPI.signInSupabase(email, password);
+        await ensureSupabaseAuthListener();
         el.sbLoginPassword.value = "";
         updateSupabaseAuthUi();
         updateApiBadge();
         el.apiModal.classList.add("hidden");
-        await loadDay(currentDate);
-        await setupRealtimeSync(true);
+        const syncTasks = [loadDay(currentDate)];
+        if (!hadListener) {
+          syncTasks.push(loadDdaysQuietly(), syncCloudPrefs());
+        }
+        await Promise.all(syncTasks);
+        const expectedKey = `supabase|${supabaseSession?.user?.id || ""}`;
+        if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
+          await setupRealtimeSync(true);
+        }
         showToast("가계부 계정으로 로그인되었습니다.", "✅");
       } catch (err) {
         showToast(`로그인 실패: ${err.message}`, "⚠️");
@@ -6655,6 +7087,14 @@
       updateSupabaseAuthUi();
       updateApiBadge();
       schedules = [];
+      backlogItems = [];
+      ddays = [];
+      undoStack = [];
+      selectedEventId = null;
+      pendingRealtimeEvents = [];
+      notifiedEventKeys.clear();
+      invalidateCarryOverSourceCache();
+      updateUndoButton();
       renderAll();
       showToast("로그아웃했습니다.");
     });
@@ -6667,12 +7107,21 @@
       el.authGateSubmitBtn.disabled = true;
       el.authGateSubmitBtn.textContent = "로그인 중...";
       try {
+        const hadListener = authListenerBound;
         supabaseSession = await PlannerAPI.signInSupabase(email, password);
+        await ensureSupabaseAuthListener();
         el.authGatePassword.value = "";
         updateSupabaseAuthUi();
         updateApiBadge();
-        await loadDay(currentDate);
-        await setupRealtimeSync(true);
+        const syncTasks = [loadDay(currentDate)];
+        if (!hadListener) {
+          syncTasks.push(loadDdaysQuietly(), syncCloudPrefs());
+        }
+        await Promise.all(syncTasks);
+        const expectedKey = `supabase|${supabaseSession?.user?.id || ""}`;
+        if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
+          await setupRealtimeSync(true);
+        }
         showToast("가계부 계정으로 로그인되었습니다.", "✅");
       } catch (err) {
         el.authGateError.textContent = err.message || "이메일 또는 비밀번호를 확인해 주세요.";
@@ -6706,9 +7155,10 @@
     document.querySelectorAll("[data-close]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetId = btn.dataset.close;
-        document.getElementById(targetId)?.classList.add("hidden");
         if (targetId === "eventModal") {
-          scheduleFlushPendingRealtime();
+          closeEventModal();
+        } else {
+          document.getElementById(targetId)?.classList.add("hidden");
         }
       });
     });
@@ -6716,39 +7166,68 @@
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
         if (e.target === bd) {
-          bd.classList.add("hidden");
           if (bd === el.eventModal) {
-            scheduleFlushPendingRealtime();
+            closeEventModal();
+          } else {
+            bd.classList.add("hidden");
           }
         }
       });
     });
 
     document.addEventListener("keydown", (e) => {
-      const tag = document.activeElement?.tagName;
-      const isEditingText = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName;
+      const inputType = tag === "INPUT" ? String(activeEl.type || "text").toLowerCase() : "";
+      const nonTextInput = new Set(["checkbox", "radio", "range", "button", "submit", "reset", "file", "color"]);
+      const isEditingText =
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(activeEl?.isContentEditable) ||
+        (tag === "INPUT" && !nonTextInput.has(inputType));
+      const hasBlockingOverlay = Boolean(
+        document.querySelector(".modal-backdrop:not(.hidden), #authGate:not(.hidden)")
+      );
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey && !isEditingText) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "z" || e.code === "KeyZ") &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !isEditingText &&
+        !hasBlockingOverlay
+      ) {
         e.preventDefault();
         undoLastAction();
         return;
       }
 
       if (e.key === "Escape") {
-        if (el.snapTimePopover && !el.snapTimePopover.classList.contains("hidden")) {
+        if (
+          el.eventModal &&
+          !el.eventModal.classList.contains("hidden") &&
+          el.snapTimePopover &&
+          !el.snapTimePopover.classList.contains("hidden")
+        ) {
           closeSnapTimePopover();
           return;
         }
         setIslandExpanded(false);
         clearTouchDraftSlot();
         const wasEventModalOpen = el.eventModal && !el.eventModal.classList.contains("hidden");
+        closeSnapTimePopover();
         document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
         if (wasEventModalOpen) {
           scheduleFlushPendingRealtime();
         }
         return;
       }
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedEventId && !isEditingText) {
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        selectedEventId &&
+        !isEditingText &&
+        !hasBlockingOverlay
+      ) {
         e.preventDefault();
         deleteScheduleById(selectedEventId);
       }
@@ -6773,30 +7252,40 @@
     }
   }
 
+  async function ensureSupabaseAuthListener() {
+    if (authListenerBound) return;
+    try {
+      const sb = await PlannerAPI.getSupabaseClient().catch(() => null);
+      if (!sb || authListenerBound) return;
+      authListenerBound = true;
+      sb.auth.onAuthStateChange((event, session) => {
+        if (event === "INITIAL_SESSION") return;
+        const prevUserId = supabaseSession?.user?.id || null;
+        const nextUserId = session?.user?.id || null;
+        supabaseSession = session || null;
+        updateApiBadge();
+        updateSupabaseAuthUi();
+        if (supabaseSession) {
+          if (event === "SIGNED_IN" || prevUserId !== nextUserId) {
+            setupRealtimeSync(prevUserId !== nextUserId);
+            syncCloudPrefs();
+            loadDdaysQuietly();
+          }
+        } else {
+          disconnectRealtime();
+        }
+      });
+    } catch {
+      // ignore listener setup error
+    }
+  }
+
   (async function bootstrap() {
     const settings = PlannerAPI.getSettings();
     if (settings.mode === "supabase") {
       try {
         supabaseSession = await PlannerAPI.getSupabaseSession();
-        const sb = await PlannerAPI.getSupabaseClient().catch(() => null);
-        if (sb) {
-          sb.auth.onAuthStateChange((event, session) => {
-            const prevUserId = supabaseSession?.user?.id || null;
-            const nextUserId = session?.user?.id || null;
-            supabaseSession = session || null;
-            updateApiBadge();
-            updateSupabaseAuthUi();
-            if (supabaseSession) {
-              if (event === "SIGNED_IN" || event === "INITIAL_SESSION" || prevUserId !== nextUserId) {
-                setupRealtimeSync(prevUserId !== nextUserId);
-                syncCloudPrefs();
-                loadDdaysQuietly();
-              }
-            } else {
-              disconnectRealtime();
-            }
-          });
-        }
+        await ensureSupabaseAuthListener();
       } catch {
         supabaseSession = null;
       }
@@ -6805,6 +7294,7 @@
     }
 
     updateSupabaseAuthUi();
+    lastMinuteSweepMin = getNowKstMinutes();
     if (settings.mode === "local") {
       await Promise.all([loadDay(currentDate), loadDdaysQuietly()]);
     } else if (supabaseSession) {
@@ -6831,10 +7321,19 @@
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       if (pomoState.isRunning) tickPomodoro();
-      syncIfChanged(true, { force: true });
-      syncCloudPrefs();
-      loadDdaysQuietly();
-      setupRealtimeSync();
+      const curMin = getNowKstMinutes();
+      if (curMin !== lastMinuteSweepMin) {
+        lastMinuteSweepMin = curMin;
+        renderEvents();
+        renderNowState();
+        renderSummaryWidget();
+      }
+      if (PlannerAPI.getSettings().mode === "supabase" && supabaseSession) {
+        syncIfChanged(true, { force: true });
+        syncCloudPrefs();
+        loadDdaysQuietly();
+        setupRealtimeSync();
+      }
       checkBrowserNotifications();
     }
   });
@@ -6843,13 +7342,16 @@
   });
 
   setInterval(() => {
-    const curMin = getNowKstMinutes();
-    if (curMin !== lastNowRenderMin) {
-      renderEvents();
-      renderNowState();
-      renderRightWidgets();
-    }
     checkBrowserNotifications();
+    if (!document.hidden && !activePointerDrag) {
+      const curMin = getNowKstMinutes();
+      if (curMin !== lastMinuteSweepMin) {
+        lastMinuteSweepMin = curMin;
+        renderEvents();
+        renderNowState();
+        renderSummaryWidget();
+      }
+    }
 
     const now = Date.now();
     // 실시간 연결 중에는 폴링하지 않고, 연결 끊김 상태일 때만 백업 폴링 수행
@@ -6864,6 +7366,7 @@
     if (!el.updateBanner) return;
 
     const UPDATE_CHECK_INTERVAL_MS = 60 * 1000;
+    const UPDATE_CHECK_MIN_GAP_MS = 45 * 1000;
     const TRACKED_ASSET_PATHS = ["./index.html", "./css/style.css", "./js/app.js", "./js/api.js"];
     let updateAvailable = false;
     let updateDismissed = false;
@@ -6883,28 +7386,33 @@
 
     const loadedSignature = readBundleSignature(document);
 
-    async function fetchAssetSignature() {
+    function readResponseAssetToken(res) {
+      if (!res || !res.ok) return "";
+      const etag = res.headers.get("etag") || "";
+      if (etag) return etag;
+      const lastModified = res.headers.get("last-modified") || "";
+      const contentLength = res.headers.get("content-length") || "";
+      return lastModified ? `${lastModified}:${contentLength}` : "";
+    }
+
+    async function fetchAssetTokens(paths = TRACKED_ASSET_PATHS) {
       const tokens = await Promise.all(
-        TRACKED_ASSET_PATHS.map(async (assetPath) => {
+        paths.map(async (assetPath) => {
           const url = new URL(assetPath, window.location.href);
           url.searchParams.set("deploy-check", String(Date.now()));
           const res = await fetch(url.toString(), { method: "HEAD", cache: "no-store" });
-          if (!res.ok) return "";
-          const etag = res.headers.get("etag") || "";
-          if (etag) return etag;
-          const lastModified = res.headers.get("last-modified") || "";
-          const contentLength = res.headers.get("content-length") || "";
-          return lastModified ? `${lastModified}:${contentLength}` : "";
+          return readResponseAssetToken(res);
         })
       );
-      if (tokens.some((t) => !t)) return "";
-      return tokens.join("|");
+      if (tokens.some((t) => !t)) return null;
+      return tokens;
     }
 
     async function initBaselineAssetSignature() {
       if (window.location.protocol === "file:") return;
       try {
-        baselineAssetSignature = await fetchAssetSignature();
+        const tokens = await fetchAssetTokens();
+        if (tokens) baselineAssetSignature = tokens.join("|");
       } catch {
         // 오프라인 상태면 이후 첫 온라인 체크 시 기준 시그니처를 기록한다.
       }
@@ -6921,7 +7429,7 @@
       if (window.location.protocol === "file:") return;
       if (updateAvailable || updateCheckInFlight) return;
       if (!loadedSignature && !baselineAssetSignature) return;
-      if (Date.now() - lastUpdateCheckAt < UPDATE_CHECK_INTERVAL_MS) return;
+      if (Date.now() - lastUpdateCheckAt < UPDATE_CHECK_MIN_GAP_MS) return;
 
       updateCheckInFlight = true;
       lastUpdateCheckAt = Date.now();
@@ -6929,9 +7437,9 @@
         window.__museSwRegistration?.update?.().catch(() => {});
         const checkUrl = new URL("./index.html", window.location.href);
         checkUrl.searchParams.set("deploy-check", String(Date.now()));
-        const [htmlRes, currentAssetSignature] = await Promise.all([
+        const [htmlRes, staticTokens] = await Promise.all([
           fetch(checkUrl.toString(), { cache: "no-store" }),
-          fetchAssetSignature().catch(() => "")
+          fetchAssetTokens(TRACKED_ASSET_PATHS.slice(1)).catch(() => null)
         ]);
 
         if (htmlRes.ok && loadedSignature) {
@@ -6944,6 +7452,9 @@
           }
         }
 
+        const indexToken = readResponseAssetToken(htmlRes);
+        const currentAssetSignature =
+          indexToken && staticTokens ? [indexToken, ...staticTokens].join("|") : "";
         if (currentAssetSignature) {
           if (!baselineAssetSignature) {
             baselineAssetSignature = currentAssetSignature;
