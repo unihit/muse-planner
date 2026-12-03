@@ -10,8 +10,17 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.3.0";
+  const APP_VERSION = "v1.4.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.4.0",
+      date: "2026-12-03",
+      items: [
+        "타임라인 상단 툴바에 '연쇄 밀기 / 겹침 허용' 원클릭 전환 버튼 및 명령 팔레트(Ctrl+K) 액션 추가",
+        "드래그·배치·리사이즈 중 Alt 키를 누르면 연쇄 밀기를 일시 해제해 즉시 나란히 겹쳐 배치 가능",
+        "좌측 도크 항목을 타임라인으로 드래그할 때 밀림 대상 블록 강조(주황) 및 겹쳐 배치(초록) 실시간 프리뷰 지원"
+      ]
+    },
     {
       version: "v1.3.0",
       date: "2026-12-03",
@@ -250,6 +259,7 @@
 
     typeFilterBar: document.getElementById("typeFilterBar"),
     earlyToggleBtn: document.getElementById("earlyToggleBtn"),
+    cascadeToggleBtn: document.getElementById("cascadeToggleBtn"),
     openRoutinesBtn: document.getElementById("openRoutinesBtn"),
     addEventBtn: document.getElementById("addEventBtn"),
     presetList: document.getElementById("presetList"),
@@ -2904,9 +2914,61 @@
     }
   }
 
-  function computeCascadePatches(ev, nextStartMin, nextEndMinOrNull) {
+  function clearCascadePreview() {
+    el.eventsLayer?.querySelectorAll(".event-block.is-cascade-preview").forEach((node) => {
+      node.classList.remove("is-cascade-preview");
+    });
+  }
+
+  function applyCascadePreview(affectedIds) {
+    if (!el.eventsLayer) return;
+    el.eventsLayer.querySelectorAll(".event-block[data-id]").forEach((node) => {
+      node.classList.toggle("is-cascade-preview", Boolean(affectedIds?.has(node.dataset.id)));
+    });
+  }
+
+  function clearTimelineDropGhost() {
+    if (el.ghostPreview) {
+      el.ghostPreview.classList.add("hidden");
+      el.ghostPreview.classList.remove("is-overlap-drop", "is-cascade-drop");
+    }
+    clearCascadePreview();
+  }
+
+  function findOverlappingEvents(excludeId, startMin, endMinOrNull) {
+    if (startMin === null || startMin === undefined) return [];
+    const visualEnd =
+      endMinOrNull !== null && endMinOrNull !== undefined
+        ? endMinOrNull
+        : Math.min(1440, startMin + 30);
+    return schedules.filter(
+      (s) =>
+        s.id !== excludeId &&
+        s.hasStartAt &&
+        s.type !== "reminder" &&
+        s.startMin < visualEnd &&
+        s.visualEndMin > startMin
+    );
+  }
+
+  function setCascadeMode(enabled) {
+    prefs.cascadeMode = Boolean(enabled);
+    PlannerAPI.savePrefs(prefs);
+    applyPrefsToUI();
+    showToast(
+      prefs.cascadeMode
+        ? "🔗 연쇄 밀기 켜짐 (드래그 중 Alt 키로 일시 겹치기)"
+        : "🔀 겹침 허용 켜짐 (배치·이동 시 나란히 겹쳐 배치)"
+    );
+  }
+
+  function toggleCascadeMode() {
+    setCascadeMode(!prefs.cascadeMode);
+  }
+
+  function computeCascadePatches(ev, nextStartMin, nextEndMinOrNull, options = {}) {
     const cascadePatches = [];
-    if (!prefs.cascadeMode || !ev || ev.type === "reminder" || nextStartMin === null) {
+    if (options.skipCascade || !prefs.cascadeMode || !ev || ev.type === "reminder" || nextStartMin === null) {
       return cascadePatches;
     }
     const movedAnchorVisualEnd =
@@ -2960,7 +3022,13 @@
   }
 
   async function commitScheduleTimeChange(ev, nextStartMin, nextEndMinOrNull, options = {}) {
-    const { recordUndo = true, customStartIso, customEndIso, successToast = null } = options;
+    const {
+      recordUndo = true,
+      customStartIso,
+      customEndIso,
+      successToast = null,
+      skipCascade = false
+    } = options;
     const targetDate = ev.date ?? currentDate;
 
     const hasCustomStart = customStartIso !== undefined;
@@ -2973,9 +3041,9 @@
         ? PlannerAPI.kstMinutesToIso(targetDate, nextEndMinOrNull)
         : null;
 
-    // 연쇄 밀기 대상 계산 (리마인더 및 기존에 이미 겹쳐 있던 일정은 제외)
+    // 연쇄 밀기 대상 계산 (리마인더·기존 겹침 일정 및 skipCascade 옵션 제외)
     const cascadePatches = !hasCustomStart
-      ? computeCascadePatches(ev, nextStartMin, nextEndMinOrNull)
+      ? computeCascadePatches(ev, nextStartMin, nextEndMinOrNull, { skipCascade })
       : [];
     const affectedSnapshots = [{ ...ev }, ...cascadePatches.map((cp) => ({ ...cp.item }))];
 
@@ -3068,8 +3136,12 @@
         });
       }
       if (recordUndo && undoEntry && (!hasCustomStart || successToast)) {
+        const defaultMsg =
+          cascadePatches.length > 0
+            ? `'${ev.title}' 배치됨 · 뒤 일정 ${cascadePatches.length}건 밀림`
+            : `'${ev.title}' 시간 변경됨`;
         showUndoToast(
-          successToast?.msg || `'${ev.title}' 시간 변경됨`,
+          successToast?.msg || defaultMsg,
           successToast?.icon || "🕒",
           undoEntry,
           4000
@@ -3156,6 +3228,16 @@
       el.earlyToggleBtn.classList.toggle("active", prefs.earlyCollapsed);
       el.earlyToggleBtn.textContent = prefs.earlyCollapsed ? "🌙 새벽 접힘" : "☀️ 전체 24h";
       el.earlyToggleBtn.title = `새벽 ${String(earlyStartHour).padStart(2, "0")}:00~${String(earlyEndHour).padStart(2, "0")}:00 접기/펼치기`;
+    }
+
+    if (el.cascadeToggleBtn) {
+      const cascadeOn = Boolean(prefs.cascadeMode);
+      el.cascadeToggleBtn.classList.toggle("active", cascadeOn);
+      el.cascadeToggleBtn.setAttribute("aria-pressed", String(cascadeOn));
+      el.cascadeToggleBtn.textContent = cascadeOn ? "🔗 연쇄 밀기" : "🔀 겹침 허용";
+      el.cascadeToggleBtn.title = cascadeOn
+        ? "연쇄 밀기 켜짐 — 배치·이동 시 겹치는 뒤 일정이 밀립니다 (클릭: 겹침 허용 · 드래그 중 Alt: 일시 겹치기)"
+        : "겹침 허용 중 — 배치·이동 시 기존 일정과 나란히 겹쳐 배치됩니다 (클릭: 연쇄 밀기 켜기)";
     }
 
     Object.entries(prefs.widgets || {}).forEach(([key, visible]) => {
@@ -3387,7 +3469,7 @@
       });
       pill.addEventListener("dragend", () => {
         activeHtmlDragPayload = null;
-        el.ghostPreview.classList.add("hidden");
+        clearTimelineDropGhost();
         scheduleFlushPendingRealtime();
       });
 
@@ -3592,7 +3674,7 @@
             activeHtmlDragPayload = null;
             card.classList.remove("is-dragging");
             clearDockDropTargets();
-            el.ghostPreview.classList.add("hidden");
+            clearTimelineDropGhost();
             scheduleFlushPendingRealtime();
           });
 
@@ -3724,7 +3806,7 @@
                 activeHtmlDragPayload = null;
                 card.classList.remove("is-dragging");
                 clearDockDropTargets();
-                el.ghostPreview.classList.add("hidden");
+                clearTimelineDropGhost();
                 scheduleFlushPendingRealtime();
               });
 
@@ -3831,7 +3913,7 @@
                 activeHtmlDragPayload = null;
                 card.classList.remove("is-dragging");
                 clearDockDropTargets();
-                el.ghostPreview.classList.add("hidden");
+                clearTimelineDropGhost();
                 scheduleFlushPendingRealtime();
               });
 
@@ -4442,6 +4524,8 @@
       let previewVisualEnd = ev.visualEndMin;
       let previewHasEnd = origHasEnd;
       let droppingToDock = null;
+      let isLeavingTimelineState = false;
+      let isAltPressed = Boolean(downEvent.altKey);
       let lastMoveSig = "";
       const dockGhostRef = { current: null };
 
@@ -4453,21 +4537,8 @@
       const timeShortSpan = block.querySelector(".event-time-short");
       const quickTimeSpan = block.querySelector(".event-quick-time");
 
-      const cleanupListeners = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onCancel);
-        window.removeEventListener("blur", onCancel);
-      };
-
-      const clearCascadePreview = () => {
-        el.eventsLayer?.querySelectorAll(".event-block.is-cascade-preview").forEach((node) => {
-          node.classList.remove("is-cascade-preview");
-        });
-      };
-
       const updateCascadePreview = (targetStart, targetHasEnd, targetVisualEnd, isLeaving) => {
-        if (!prefs.cascadeMode || ev.type === "reminder" || isLeaving || droppingToDock) {
+        if (isAltPressed || !prefs.cascadeMode || ev.type === "reminder" || isLeaving || droppingToDock) {
           clearCascadePreview();
           return;
         }
@@ -4477,13 +4548,77 @@
             : targetVisualEnd
           : null;
         const affectedIds = new Set(computeCascadePatches(ev, targetStart, previewEnd).map((c) => c.id));
-        el.eventsLayer?.querySelectorAll(".event-block[data-id]").forEach((node) => {
-          node.classList.toggle("is-cascade-preview", affectedIds.has(node.dataset.id));
-        });
+        applyCascadePreview(affectedIds);
+      };
+
+      const renderPointerPreview = () => {
+        const nextMoveSig = `${previewStart}|${previewHasEnd ? 1 : 0}|${previewVisualEnd}|${droppingToDock || ""}|${isLeavingTimelineState ? 1 : 0}|${isAltPressed ? 1 : 0}`;
+        if (nextMoveSig === lastMoveSig) return;
+        lastMoveSig = nextMoveSig;
+
+        const earlyStartMin = getEarlyStartMin();
+        const visualStart =
+          prefs.earlyCollapsed && previewStart >= earlyStartMin && previewStart < getEarlyEndMin()
+            ? getEarlyEndMin()
+            : previewStart;
+        const top = minToY(visualStart);
+        const height = Math.max(26, endMinToY(previewVisualEnd, visualStart) - top);
+        block.style.top = `${top}px`;
+        block.style.height = `${height - 2}px`;
+
+        const previewEndForOverlap = previewHasEnd
+          ? mode === "move" && origRealDur !== null
+            ? previewStart + origRealDur
+            : previewVisualEnd
+          : null;
+        const isOverlapBypass =
+          isAltPressed &&
+          Boolean(prefs.cascadeMode) &&
+          ev.type !== "reminder" &&
+          !isLeavingTimelineState &&
+          !droppingToDock &&
+          findOverlappingEvents(ev.id, previewStart, previewEndForOverlap).length > 0;
+        block.classList.toggle("is-overlap-bypass", isOverlapBypass);
+
+        const suffix = isOverlapBypass ? " · 🔀 겹쳐 배치" : "";
+        const liveFullTime = (previewHasEnd
+          ? `${minToTimeStr(previewStart)} - ${minToTimeStr(previewVisualEnd)} (${previewVisualEnd - previewStart}분)`
+          : minToTimeStr(previewStart)) + suffix;
+        const liveShortTime = (previewHasEnd
+          ? `${minToTimeStr(previewStart)}–${minToTimeStr(previewVisualEnd)}`
+          : minToTimeStr(previewStart)) + suffix;
+        if (timeFullSpan && timeShortSpan) {
+          timeFullSpan.textContent = liveFullTime;
+          timeShortSpan.textContent = liveShortTime;
+        } else if (timeSpan) {
+          timeSpan.textContent = liveFullTime;
+        }
+        if (quickTimeSpan) {
+          quickTimeSpan.textContent = liveFullTime;
+        }
+        updateCascadePreview(previewStart, previewHasEnd, previewVisualEnd, isLeavingTimelineState);
+      };
+
+      const onAltKeyChange = (keyEvent) => {
+        if (keyEvent.key !== "Alt") return;
+        const nextAlt = keyEvent.type === "keydown";
+        if (nextAlt === isAltPressed) return;
+        isAltPressed = nextAlt;
+        if (hasMoved) renderPointerPreview();
+      };
+
+      const cleanupListeners = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
+        window.removeEventListener("keydown", onAltKeyChange);
+        window.removeEventListener("keyup", onAltKeyChange);
       };
 
       const onMove = (moveEvent) => {
         if (moveEvent.pointerId !== activePointerId) return;
+        isAltPressed = Boolean(moveEvent.altKey);
         const dy = moveEvent.clientY - startClientY;
         const dx = Math.abs(moveEvent.clientX - startClientX);
 
@@ -4540,34 +4675,8 @@
           previewHasEnd = true;
         }
 
-        const nextMoveSig = `${previewStart}|${previewHasEnd ? 1 : 0}|${previewVisualEnd}|${droppingToDock || ""}|${leavingTimeline ? 1 : 0}`;
-        if (nextMoveSig === lastMoveSig) return;
-        lastMoveSig = nextMoveSig;
-
-        const visualStart =
-          prefs.earlyCollapsed && previewStart >= earlyStartMin && previewStart < earlyEndMin
-            ? earlyEndMin
-            : previewStart;
-        const top = minToY(visualStart);
-        const height = Math.max(26, endMinToY(previewVisualEnd, visualStart) - top);
-        block.style.top = `${top}px`;
-        block.style.height = `${height - 2}px`;
-        const liveFullTime = previewHasEnd
-          ? `${minToTimeStr(previewStart)} - ${minToTimeStr(previewVisualEnd)} (${previewVisualEnd - previewStart}분)`
-          : minToTimeStr(previewStart);
-        const liveShortTime = previewHasEnd
-          ? `${minToTimeStr(previewStart)}–${minToTimeStr(previewVisualEnd)}`
-          : minToTimeStr(previewStart);
-        if (timeFullSpan && timeShortSpan) {
-          timeFullSpan.textContent = liveFullTime;
-          timeShortSpan.textContent = liveShortTime;
-        } else if (timeSpan) {
-          timeSpan.textContent = liveFullTime;
-        }
-        if (quickTimeSpan) {
-          quickTimeSpan.textContent = liveFullTime;
-        }
-        updateCascadePreview(previewStart, previewHasEnd, previewVisualEnd, leavingTimeline);
+        isLeavingTimelineState = leavingTimeline;
+        renderPointerPreview();
       };
 
       const onCancel = (cancelEvent) => {
@@ -4576,7 +4685,7 @@
         }
         activePointerDrag = false;
         cleanupListeners();
-        block.classList.remove("is-dragging");
+        block.classList.remove("is-dragging", "is-overlap-bypass");
         clearCascadePreview();
         clearDockDragState(block, dockGhostRef);
         if (hasMoved) renderEvents();
@@ -4587,9 +4696,10 @@
         if (upEvent && upEvent.pointerId !== undefined && upEvent.pointerId !== activePointerId) {
           return;
         }
+        const skipCascade = Boolean(upEvent?.altKey || isAltPressed);
         activePointerDrag = false;
         cleanupListeners();
-        block.classList.remove("is-dragging");
+        block.classList.remove("is-dragging", "is-overlap-bypass");
         clearCascadePreview();
         clearDockDragState(block, dockGhostRef);
 
@@ -4628,7 +4738,7 @@
             (origHasEnd && finalEndOrNull !== ev.endMin);
 
           if (changed) {
-            await commitScheduleTimeChange(ev, previewStart, finalEndOrNull);
+            await commitScheduleTimeChange(ev, previewStart, finalEndOrNull, { skipCascade });
           } else {
             renderEvents();
           }
@@ -4641,6 +4751,8 @@
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onCancel);
       window.addEventListener("blur", onCancel);
+      window.addEventListener("keydown", onAltKeyChange);
+      window.addEventListener("keyup", onAltKeyChange);
     };
 
     topHandle.addEventListener("pointerdown", (e) => startPointerOp("resize-top", e));
@@ -4865,36 +4977,61 @@
       if (!activeHtmlDragPayload) return;
       e.preventDefault();
       if (touchDraftSlot) clearTouchDraftSlot();
+      const isAlt = Boolean(e.altKey);
       const span = Math.max(15, activeHtmlDragPayload.durationMin || getDefaultDurationMin());
       const dropStart = clamp(snap(yToMin(getDropY(e.clientY))), getTimelineMinBound(), 1440 - span);
       const dropEnd = dropStart + span;
-      const ghostKey = `${activeHtmlDragPayload.id || activeHtmlDragPayload.title}|${dropStart}|${span}`;
+      const dragEndOrNull =
+        activeHtmlDragPayload.durationMin > 0 ? Math.min(1440, dropStart + activeHtmlDragPayload.durationMin) : null;
+      const ghostKey = `${activeHtmlDragPayload.kind}|${activeHtmlDragPayload.id || activeHtmlDragPayload.title}|${dropStart}|${span}|${isAlt ? 1 : 0}`;
       if (ghostKey === lastDropGhostKey) return;
       lastDropGhostKey = ghostKey;
 
       const top = minToY(dropStart);
       const h = Math.max(24, endMinToY(dropEnd, dropStart) - top);
+      const canCascadeKind = activeHtmlDragPayload.kind === "untimed" || activeHtmlDragPayload.kind === "placed";
+      const dragItem =
+        canCascadeKind && activeHtmlDragPayload.id
+          ? schedules.find((s) => s.id === activeHtmlDragPayload.id)
+          : null;
+      const cascadePatches =
+        canCascadeKind && !isAlt && dragItem && activeHtmlDragPayload.type !== "reminder"
+          ? computeCascadePatches(dragItem, dropStart, dragEndOrNull)
+          : [];
+      const overlaps =
+        activeHtmlDragPayload.type !== "reminder"
+          ? findOverlappingEvents(dragItem?.id || null, dropStart, dragEndOrNull)
+          : [];
 
+      applyCascadePreview(new Set(cascadePatches.map((c) => c.id)));
+      el.ghostPreview.classList.remove("is-touch-draft");
+      el.ghostPreview.classList.toggle("is-cascade-drop", cascadePatches.length > 0);
+      el.ghostPreview.classList.toggle("is-overlap-drop", cascadePatches.length === 0 && overlaps.length > 0);
       el.ghostPreview.style.top = `${top}px`;
       el.ghostPreview.style.height = `${h}px`;
-      el.ghostPreview.textContent =
-        activeHtmlDragPayload.durationMin > 0
-          ? `📥 ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)} ~ ${minToTimeStr(dropEnd)})`
-          : `🔔 ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)})`;
+      if (activeHtmlDragPayload.durationMin <= 0) {
+        el.ghostPreview.textContent = `🔔 ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)})`;
+      } else if (cascadePatches.length > 0) {
+        el.ghostPreview.textContent = `📥 ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)} ~ ${minToTimeStr(dropEnd)}) · ↳ ${cascadePatches.length}건 뒤로 밀림 (Alt: 겹쳐 배치)`;
+      } else if (overlaps.length > 0) {
+        el.ghostPreview.textContent = `🔀 겹쳐 배치 · ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)} ~ ${minToTimeStr(dropEnd)})`;
+      } else {
+        el.ghostPreview.textContent = `📥 ${activeHtmlDragPayload.title} (${minToTimeStr(dropStart)} ~ ${minToTimeStr(dropEnd)})`;
+      }
       el.ghostPreview.classList.remove("hidden");
     });
 
     el.timelineScroll.addEventListener("dragleave", (e) => {
       if (!el.timelineScroll.contains(e.relatedTarget)) {
         lastDropGhostKey = "";
-        el.ghostPreview.classList.add("hidden");
+        clearTimelineDropGhost();
       }
     });
 
     el.timelineScroll.addEventListener("drop", async (e) => {
       e.preventDefault();
       lastDropGhostKey = "";
-      el.ghostPreview.classList.add("hidden");
+      clearTimelineDropGhost();
       let payload = activeHtmlDragPayload;
       if (!payload) {
         try {
@@ -4909,11 +5046,12 @@
       const span = Math.max(15, payload.durationMin || getDefaultDurationMin());
       const dropStart = clamp(snap(yToMin(getDropY(e.clientY))), getTimelineMinBound(), 1440 - span);
       const dropEnd = payload.durationMin > 0 ? Math.min(1440, dropStart + payload.durationMin) : null;
+      const skipCascade = Boolean(e.altKey);
 
       try {
         if (payload.kind === "untimed" || payload.kind === "placed") {
           const item = schedules.find((s) => s.id === payload.id);
-          if (item) await commitScheduleTimeChange(item, dropStart, dropEnd);
+          if (item) await commitScheduleTimeChange(item, dropStart, dropEnd, { skipCascade });
         } else if (payload.kind === "backlog") {
           const item = backlogItems.find((b) => b.id === payload.id);
           if (item) {
@@ -4974,7 +5112,7 @@
       e.stopPropagation();
       clearDockDropTargets();
       activeHtmlDragPayload = null;
-      el.ghostPreview?.classList.add("hidden");
+      clearTimelineDropGhost();
 
       try {
         await onDropPayload(payload);
@@ -7155,6 +7293,18 @@
       },
       {
         kind: "action",
+        id: "act-cascade",
+        icon: prefs.cascadeMode ? "🔀" : "🔗",
+        title: prefs.cascadeMode ? "겹침 허용으로 전환" : "연쇄 밀기 켜기",
+        sub: prefs.cascadeMode
+          ? "현재 연쇄 밀기 켜짐 → 배치·이동 시 나란히 겹쳐 배치"
+          : "현재 겹침 허용 중 → 배치·이동 시 뒤 일정 함께 밀기",
+        badge: prefs.cascadeMode ? "밀기 ON" : "겹침",
+        keywords: "연쇄 밀기 겹침 허용 cascade overlap",
+        run: () => toggleCascadeMode()
+      },
+      {
+        kind: "action",
         id: "act-settings",
         icon: "⚙️",
         title: "플래너 설정 열기",
@@ -7674,10 +7824,11 @@
     });
 
     el.cascadeCheck?.addEventListener("change", (e) => {
-      prefs.cascadeMode = e.target.checked;
-      PlannerAPI.savePrefs(prefs);
-      applyPrefsToUI();
-      showToast(prefs.cascadeMode ? "🔗 연쇄 밀기 켜짐" : "연쇄 밀기 꺼짐");
+      setCascadeMode(e.target.checked);
+    });
+
+    el.cascadeToggleBtn?.addEventListener("click", () => {
+      toggleCascadeMode();
     });
 
     el.earlyToggleBtn.addEventListener("click", () => {

@@ -2061,6 +2061,26 @@ html[data-theme="light"] .hour-row::after {
   color: var(--text);
 }
 
+.ghost-preview.is-overlap-drop {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: #10b981;
+}
+
+.ghost-preview.is-cascade-drop {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: #f59e0b;
+}
+
+html[data-theme="light"] .ghost-preview.is-overlap-drop {
+  background: rgba(16, 185, 129, 0.16);
+  color: #065f46;
+}
+
+html[data-theme="light"] .ghost-preview.is-cascade-drop {
+  background: rgba(245, 158, 11, 0.16);
+  color: #92400e;
+}
+
 .ghost-preview.is-touch-draft {
   pointer-events: auto;
   touch-action: none;
@@ -2221,6 +2241,11 @@ html[data-theme="light"] .event-block.is-selected {
   outline: 1.5px dashed #f59e0b;
   outline-offset: 1px;
   box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.16);
+}
+
+.event-block.is-dragging.is-overlap-bypass {
+  border-color: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35), 0 14px 32px rgba(0, 0, 0, 0.35);
 }
 
 .event-block.type-schedule {
