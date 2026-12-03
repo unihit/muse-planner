@@ -10,8 +10,19 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.1.0";
+  const APP_VERSION = "v1.2.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.2.0",
+      date: "2026-12-03",
+      items: [
+        "우측 위젯(핵심 Top 3·데일리 습관·뽀모도로 누적·퀵 스크래치패드) Supabase 실시간 동기화 및 Muse API(/v1/daily-state) 연동",
+        "실행 중 뽀모도로 타이머 새로고침 자동 복원 지원",
+        "메인 타임라인 건너뛰기(↷)·내일로 미루기(+1일)·복제 및 최근 7일 미완료 선택 이월 지원",
+        "전역 검색·빠른 명령 팔레트(Ctrl+K / 🔍) 및 달력 팝오버 일정·D-Day 도트 표시",
+        "월간 리포트 루틴별 달성률·연속 스트릭(🔥) 및 요일별 완료율 패턴 차트 추가"
+      ]
+    },
     {
       version: "v1.1.0",
       date: "2026-12-03",
@@ -71,7 +82,16 @@
   let backlogItems = [];
   let ddays = [];
   let carryOverCount = 0;
+  let carryOverRoutineCount = 0;
   let carryOverCheckToken = 0;
+  let carryOverModalItems = [];
+  let carryOverSelectedIds = new Set();
+  const calendarMonthCache = new Map();
+  let calendarFetchToken = 0;
+  let searchIndexCache = { fetchedAt: 0, from: "", to: "", items: [] };
+  let searchFetchToken = 0;
+  let cmdPaletteEntries = [];
+  let cmdPaletteActiveIdx = 0;
   let widgetsState = PlannerAPI.createEmptyWidgetsState();
   const pomoState = {
     mode: "focus",
@@ -125,7 +145,7 @@
   let authListenerBound = false;
   let memoSaveTimer = null;
   let memoSavePendingDate = null;
-  let carryOverSourceCache = { date: "", items: null };
+  let carryOverSourceCache = { targetDate: "", from: "", to: "", items: null };
   let realtimeDebounceTimer = null;
   let deferredRealtimeFlushTimer = null;
   let pendingRealtimeEvents = [];
@@ -179,6 +199,7 @@
     nowDoneBtn: document.getElementById("nowDoneBtn"),
     islandNextInfo: document.getElementById("islandNextInfo"),
     islandReminderInfo: document.getElementById("islandReminderInfo"),
+    openSearchPaletteBtn: document.getElementById("openSearchPaletteBtn"),
     undoBtn: document.getElementById("undoBtn"),
     syncNowBtn: document.getElementById("syncNowBtn"),
     openApiModalBtn: document.getElementById("openApiModalBtn"),
@@ -303,7 +324,30 @@
     editDone: document.getElementById("editDone"),
     editMemo: document.getElementById("editMemo"),
     editMemoLinkPreview: document.getElementById("editMemoLinkPreview"),
+    modalSkipStatusBanner: document.getElementById("modalSkipStatusBanner"),
+    eventModalQuickActions: document.getElementById("eventModalQuickActions"),
+    modalSkipBtn: document.getElementById("modalSkipBtn"),
+    modalPostponeBtn: document.getElementById("modalPostponeBtn"),
+    modalDuplicateBtn: document.getElementById("modalDuplicateBtn"),
+    modalSkipReasonBox: document.getElementById("modalSkipReasonBox"),
+    modalSkipReasonInput: document.getElementById("modalSkipReasonInput"),
+    modalSkipConfirmBtn: document.getElementById("modalSkipConfirmBtn"),
+    modalSkipCancelBtn: document.getElementById("modalSkipCancelBtn"),
     deleteEventModalBtn: document.getElementById("deleteEventModalBtn"),
+
+    carryOverModal: document.getElementById("carryOverModal"),
+    carryOverSelectAllCheck: document.getElementById("carryOverSelectAllCheck"),
+    carryOverExcludeRoutinesCheck: document.getElementById("carryOverExcludeRoutinesCheck"),
+    carryOverRoutineCountLabel: document.getElementById("carryOverRoutineCountLabel"),
+    carryOverHint: document.getElementById("carryOverHint"),
+    carryOverList: document.getElementById("carryOverList"),
+    carryOverSelectedSummary: document.getElementById("carryOverSelectedSummary"),
+    carryOverConfirmBtn: document.getElementById("carryOverConfirmBtn"),
+
+    commandPaletteModal: document.getElementById("commandPaletteModal"),
+    cmdPaletteInput: document.getElementById("cmdPaletteInput"),
+    cmdPaletteStatus: document.getElementById("cmdPaletteStatus"),
+    cmdPaletteList: document.getElementById("cmdPaletteList"),
 
     presetManageList: document.getElementById("presetManageList"),
     addPresetForm: document.getElementById("addPresetForm"),
@@ -831,7 +875,72 @@
     }
   }
 
-  function renderCalendarPopover() {
+  function invalidateCalendarMonthCache(dateStr = "") {
+    if (!dateStr) {
+      calendarMonthCache.clear();
+    } else {
+      for (const [key, entry] of calendarMonthCache.entries()) {
+        if (entry && dateStr >= entry.from && dateStr <= entry.to) {
+          calendarMonthCache.delete(key);
+        }
+      }
+    }
+    if (el.calendarPopover && !el.calendarPopover.classList.contains("hidden")) {
+      renderCalendarPopover();
+    }
+  }
+
+  function invalidateSearchIndexCache() {
+    searchIndexCache = { fetchedAt: 0, from: "", to: "", items: [] };
+  }
+
+  function getCalendarGridRange(year, monthIdx) {
+    const firstDow = new Date(Date.UTC(year, monthIdx, 1)).getUTCDay();
+    const startDt = new Date(Date.UTC(year, monthIdx, 1 - firstDow));
+    const endDt = new Date(Date.UTC(year, monthIdx, 1 - firstDow + 41));
+    return {
+      firstDow,
+      from: formatYmd(startDt.getUTCFullYear(), startDt.getUTCMonth(), startDt.getUTCDate()),
+      to: formatYmd(endDt.getUTCFullYear(), endDt.getUTCMonth(), endDt.getUTCDate())
+    };
+  }
+
+  async function ensureCalendarMonthData(year, monthIdx) {
+    const key = `${year}-${String(monthIdx + 1).padStart(2, "0")}`;
+    const existing = calendarMonthCache.get(key);
+    if (existing && Date.now() - existing.fetchedAt < 60000) {
+      return existing;
+    }
+    const { from, to } = getCalendarGridRange(year, monthIdx);
+    const token = ++calendarFetchToken;
+    try {
+      const rows = await PlannerAPI.fetchSchedulesRange(from, to);
+      const byDate = new Map();
+      for (const row of rows || []) {
+        if (!row || !row.date) continue;
+        const bucket = byDate.get(row.date);
+        if (bucket) bucket.push(row);
+        else byDate.set(row.date, [row]);
+      }
+      const entry = { from, to, byDate, fetchedAt: Date.now() };
+      calendarMonthCache.set(key, entry);
+      if (
+        token === calendarFetchToken &&
+        el.calendarPopover &&
+        !el.calendarPopover.classList.contains("hidden") &&
+        calendarViewMonth &&
+        calendarViewMonth.year === year &&
+        calendarViewMonth.monthIdx === monthIdx
+      ) {
+        renderCalendarPopover({ skipFetch: true });
+      }
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  function renderCalendarPopover(options = {}) {
     if (!el.calDaysGrid || !el.calMonthLabel) return;
     if (!calendarViewMonth) {
       const p = parseDateParts(currentDate);
@@ -840,8 +949,19 @@
     const { year, monthIdx } = calendarViewMonth;
     el.calMonthLabel.textContent = `${year}년 ${monthIdx + 1}월`;
 
-    const firstDow = new Date(Date.UTC(year, monthIdx, 1)).getUTCDay();
+    const { firstDow } = getCalendarGridRange(year, monthIdx);
     const todayStr = PlannerAPI.todayKst();
+    const monthKey = `${year}-${String(monthIdx + 1).padStart(2, "0")}`;
+    const monthEntry = calendarMonthCache.get(monthKey);
+    const settingsMode = PlannerAPI.getSettings().mode;
+
+    const ddaysByDate = new Map();
+    for (const d of Array.isArray(ddays) ? ddays : []) {
+      if (!d || !d.date) continue;
+      const bucket = ddaysByDate.get(d.date);
+      if (bucket) bucket.push(d);
+      else ddaysByDate.set(d.date, [d]);
+    }
 
     el.calDaysGrid.innerHTML = "";
     const frag = document.createDocumentFragment();
@@ -854,9 +974,20 @@
       const cellStr = formatYmd(cYear, cMonthIdx, cDay);
       const holidayName = getKoreanHolidayName(cellStr);
 
+      let dayItems = [];
+      if (cellStr === currentDate) {
+        dayItems = Array.isArray(schedules) ? schedules : [];
+      } else if (monthEntry?.byDate?.has(cellStr)) {
+        dayItems = monthEntry.byDate.get(cellStr) || [];
+      } else if (!monthEntry && settingsMode === "supabase") {
+        dayItems = PlannerAPI.getCachedSchedules(cellStr) || [];
+      }
+      const dayDdays = ddaysByDate.get(cellStr) || [];
+
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "cal-day-btn";
+      btn.dataset.date = cellStr;
       if (holidayName) {
         btn.classList.add("is-holiday", "is-sun");
       } else if (cDow === 6) {
@@ -867,10 +998,51 @@
       if (cMonthIdx !== monthIdx) btn.classList.add("is-other-month");
       if (cellStr === todayStr) btn.classList.add("is-today");
       if (cellStr === currentDate) btn.classList.add("is-selected");
-      btn.textContent = String(cDay);
-      btn.title = holidayName
-        ? `${cellStr} (${CAL_WEEKDAY_LABELS[cDow]}) · ${holidayName}`
-        : `${cellStr} (${CAL_WEEKDAY_LABELS[cDow]})`;
+
+      const numSpan = document.createElement("span");
+      numSpan.className = "cal-day-num";
+      numSpan.textContent = String(cDay);
+      btn.appendChild(numSpan);
+
+      const dotsSpan = document.createElement("span");
+      dotsSpan.className = "cal-day-dots";
+      dotsSpan.setAttribute("aria-hidden", "true");
+
+      let scheduleStatusLabel = "";
+      if (dayItems.length > 0) {
+        const stats = PlannerAPI.computeCompletionStats(dayItems, prefs);
+        let dotCls = "is-skipped-only";
+        if (stats.total > 0 && stats.done === stats.total) {
+          dotCls = "is-all-done";
+          scheduleStatusLabel = `일정 ${dayItems.length}개 (모두 완료)`;
+        } else if (stats.done > 0 && stats.remaining > 0) {
+          dotCls = "is-partial";
+          scheduleStatusLabel = `일정 ${dayItems.length}개 (${stats.done}/${stats.total} 완료)`;
+        } else if (dayItems.some((s) => !PlannerAPI.isScheduleSkipped(s))) {
+          dotCls = "is-planned";
+          scheduleStatusLabel = `일정 ${dayItems.length}개`;
+        } else {
+          scheduleStatusLabel = `건너뜀 ${dayItems.length}개`;
+        }
+        const dot = document.createElement("i");
+        dot.className = `cal-dot ${dotCls}`;
+        dotsSpan.appendChild(dot);
+      }
+      if (dayDdays.length > 0) {
+        const ddayDot = document.createElement("i");
+        ddayDot.className = "cal-dot is-dday";
+        dotsSpan.appendChild(ddayDot);
+      }
+      btn.appendChild(dotsSpan);
+
+      const titleParts = [`${cellStr} (${CAL_WEEKDAY_LABELS[cDow]})`];
+      if (holidayName) titleParts.push(holidayName);
+      if (scheduleStatusLabel) titleParts.push(scheduleStatusLabel);
+      if (dayDdays.length > 0) {
+        titleParts.push(`D-Day: ${dayDdays.map((d) => d.title).join(", ")}`);
+      }
+      btn.title = titleParts.join(" · ");
+
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         closeCalendarPopover();
@@ -879,15 +1051,19 @@
       frag.appendChild(btn);
     }
     el.calDaysGrid.appendChild(frag);
+
+    if (!options.skipFetch) {
+      void ensureCalendarMonthData(year, monthIdx);
+    }
   }
 
   function openCalendarPopover() {
     if (!el.calendarPopover) return;
     const p = parseDateParts(currentDate);
     calendarViewMonth = { year: p.year, monthIdx: p.monthIdx };
-    renderCalendarPopover();
     el.calendarPopover.classList.remove("hidden");
     el.datePickerBtn?.setAttribute("aria-expanded", "true");
+    renderCalendarPopover();
   }
 
   function closeCalendarPopover() {
@@ -911,7 +1087,10 @@
   function updateCarryOverButtonUi() {
     if (!el.carryOverBtn) return;
     if (carryOverCount > 0) {
-      el.carryOverBtn.textContent = `↩ 어제 ${carryOverCount}`;
+      el.carryOverBtn.textContent = `↩ 이월 ${carryOverCount}`;
+      el.carryOverBtn.classList.remove("hidden");
+    } else if (carryOverRoutineCount > 0) {
+      el.carryOverBtn.textContent = `↩ 이월 (루틴 ${carryOverRoutineCount})`;
       el.carryOverBtn.classList.remove("hidden");
     } else {
       el.carryOverBtn.classList.add("hidden");
@@ -923,7 +1102,7 @@
       (targetItems || []).map((item) => `${item.type}:${String(item.title || "").trim()}`)
     );
     return (prevItems || []).filter((item) => {
-      if (item.done || PlannerAPI.isScheduleSkipped(item) || item.hasStartAt || item.template_id) {
+      if (!item || item.done || PlannerAPI.isScheduleSkipped(item) || item.type === "reminder") {
         return false;
       }
       const key = `${item.type}:${String(item.title || "").trim()}`;
@@ -932,29 +1111,42 @@
   }
 
   function invalidateCarryOverSourceCache(dateStr = "") {
-    if (!dateStr || carryOverSourceCache.date === dateStr) {
-      carryOverSourceCache = { date: "", items: null };
+    if (!dateStr) {
+      carryOverSourceCache = { targetDate: "", from: "", to: "", items: null };
+      return;
+    }
+    if (
+      carryOverSourceCache.targetDate === dateStr ||
+      (carryOverSourceCache.from &&
+        carryOverSourceCache.to &&
+        dateStr >= carryOverSourceCache.from &&
+        dateStr <= carryOverSourceCache.to)
+    ) {
+      carryOverSourceCache = { targetDate: "", from: "", to: "", items: null };
     }
   }
 
   async function refreshCarryOverCount(targetDate = currentDate) {
     const token = ++carryOverCheckToken;
-    const yesterday = PlannerAPI.shiftDateStr(targetDate, -1);
+    const fromStr = PlannerAPI.shiftDateStr(targetDate, -7);
+    const toStr = PlannerAPI.shiftDateStr(targetDate, -1);
     try {
-      let prevItems;
-      if (carryOverSourceCache.date === yesterday && Array.isArray(carryOverSourceCache.items)) {
-        prevItems = carryOverSourceCache.items;
+      let rawItems;
+      if (carryOverSourceCache.targetDate === targetDate && Array.isArray(carryOverSourceCache.items)) {
+        rawItems = carryOverSourceCache.items;
       } else {
-        prevItems = await PlannerAPI.fetchSchedules(yesterday, { applyRoutines: false });
+        rawItems = await PlannerAPI.fetchRecentCarryOverCandidates(targetDate, [], { days: 7 });
         if (token !== carryOverCheckToken || targetDate !== currentDate) return;
-        carryOverSourceCache = { date: yesterday, items: prevItems };
+        carryOverSourceCache = { targetDate, from: fromStr, to: toStr, items: rawItems };
       }
-      const candidates = filterCarryOverCandidatesLocally(prevItems, schedules);
+      const candidates = filterCarryOverCandidatesLocally(rawItems, schedules);
       if (token !== carryOverCheckToken || targetDate !== currentDate) return;
-      carryOverCount = candidates.length;
+      carryOverRoutineCount = candidates.filter((item) => Boolean(item.template_id)).length;
+      carryOverCount = candidates.filter((item) => !item.template_id).length;
     } catch {
       if (token !== carryOverCheckToken || targetDate !== currentDate) return;
       carryOverCount = 0;
+      carryOverRoutineCount = 0;
     }
     updateCarryOverButtonUi();
   }
@@ -1086,21 +1278,170 @@
 
   let isCarryingOver = false;
 
-  async function carryOverYesterdayUntimed() {
+  function getVisibleCarryOverItems() {
+    const excludeRoutines = Boolean(el.carryOverExcludeRoutinesCheck?.checked);
+    return excludeRoutines
+      ? carryOverModalItems.filter((item) => !item.template_id)
+      : carryOverModalItems;
+  }
+
+  function updateCarryOverSelectionSummary() {
+    const visible = getVisibleCarryOverItems();
+    const selectedVisible = visible.filter((item) => carryOverSelectedIds.has(item.id));
+    if (el.carryOverSelectAllCheck) {
+      el.carryOverSelectAllCheck.disabled = visible.length === 0;
+      el.carryOverSelectAllCheck.checked = visible.length > 0 && selectedVisible.length === visible.length;
+      el.carryOverSelectAllCheck.indeterminate =
+        selectedVisible.length > 0 && selectedVisible.length < visible.length;
+    }
+    if (el.carryOverSelectedSummary) {
+      el.carryOverSelectedSummary.textContent = `${selectedVisible.length}개 선택됨 (전체 ${visible.length}개)`;
+    }
+    if (el.carryOverConfirmBtn) {
+      el.carryOverConfirmBtn.disabled = selectedVisible.length === 0 || isCarryingOver;
+    }
+  }
+
+  function renderCarryOverModalList() {
+    if (!el.carryOverList) return;
+    const routineCount = carryOverModalItems.filter((item) => Boolean(item.template_id)).length;
+    if (el.carryOverRoutineCountLabel) {
+      el.carryOverRoutineCountLabel.textContent = routineCount > 0 ? `(${routineCount}건)` : "";
+    }
+
+    const visible = getVisibleCarryOverItems();
+    el.carryOverList.innerHTML = "";
+    if (!visible.length) {
+      const hasHiddenRoutines = Boolean(el.carryOverExcludeRoutinesCheck?.checked) && routineCount > 0;
+      el.carryOverList.innerHTML = `<div class="carryover-empty">${
+        hasHiddenRoutines
+          ? `제외된 반복 루틴 ${routineCount}건 외에는 미완료 항목이 없습니다.<br/>위 '반복 루틴 제외' 체크를 해제하면 확인할 수 있습니다.`
+          : "최근 7일 내 이월할 미완료 일정·할 일이 없습니다."
+      }</div>`;
+      updateCarryOverSelectionSummary();
+      return;
+    }
+
+    const groups = new Map();
+    for (const item of visible) {
+      const bucket = groups.get(item.date);
+      if (bucket) bucket.push(item);
+      else groups.set(item.date, [item]);
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const [dateStr, items] of groups.entries()) {
+      const groupEl = document.createElement("div");
+      groupEl.className = "carryover-date-group";
+      const diffDays = Math.round(
+        (parseUtcMidnight(currentDate) - parseUtcMidnight(dateStr)) / 86400000
+      );
+      const dowLabel = CAL_WEEKDAY_LABELS[parseDateParts(dateStr).dow] || "";
+      const headEl = document.createElement("div");
+      headEl.className = "carryover-date-head";
+      headEl.textContent = `${dateStr} (${dowLabel})${diffDays > 0 ? ` · ${diffDays}일 전` : ""} · ${items.length}건`;
+      groupEl.appendChild(headEl);
+
+      for (const item of items) {
+        const label = document.createElement("label");
+        label.className = "carryover-item";
+        label.dataset.id = item.id;
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "carryover-item-check";
+        cb.checked = carryOverSelectedIds.has(item.id);
+        cb.addEventListener("change", () => {
+          if (cb.checked) carryOverSelectedIds.add(item.id);
+          else carryOverSelectedIds.delete(item.id);
+          updateCarryOverSelectionSummary();
+        });
+
+        const body = document.createElement("div");
+        body.className = "carryover-item-body";
+        const typeLabel = TYPE_META[item.type]?.label || "일정";
+        const timeBadge = item.hasStartAt
+          ? `<span class="carryover-badge is-placed">🕒 ${escapeHtml(formatEventTimeShort(item))} 배치</span>`
+          : `<span class="carryover-badge is-untimed">📌 미배치</span>`;
+        const routineBadge = item.template_id
+          ? `<span class="carryover-badge is-routine">🔁 루틴</span>`
+          : "";
+        body.innerHTML = `
+          <div class="carryover-item-title">${escapeHtml(item.title)}</div>
+          <div class="carryover-item-badges">
+            <span class="carryover-badge">${escapeHtml(typeLabel)}</span>
+            ${timeBadge}
+            ${routineBadge}
+          </div>
+        `;
+
+        label.appendChild(cb);
+        label.appendChild(body);
+        groupEl.appendChild(label);
+      }
+      frag.appendChild(groupEl);
+    }
+    el.carryOverList.appendChild(frag);
+    updateCarryOverSelectionSummary();
+  }
+
+  async function openCarryOverModal() {
+    if (!el.carryOverModal) return;
+    const targetDate = currentDate;
+    carryOverModalItems = [];
+    carryOverSelectedIds = new Set();
+    if (el.carryOverExcludeRoutinesCheck) {
+      el.carryOverExcludeRoutinesCheck.checked = true;
+    }
+    if (el.carryOverHint) {
+      el.carryOverHint.textContent = `선택한 항목은 ${targetDate} 미배치 목록으로 옮겨집니다. (배치된 일정의 시간은 해제됩니다)`;
+    }
+    if (el.carryOverRoutineCountLabel) {
+      el.carryOverRoutineCountLabel.textContent = "";
+    }
+    if (el.carryOverList) {
+      el.carryOverList.innerHTML = `<div class="carryover-empty">최근 7일 미완료 항목을 불러오는 중...</div>`;
+    }
+    updateCarryOverSelectionSummary();
+    el.carryOverModal.classList.remove("hidden");
+
+    try {
+      const candidates = await PlannerAPI.fetchRecentCarryOverCandidates(targetDate, schedules, { days: 7 });
+      if (targetDate !== currentDate) return;
+      carryOverModalItems = candidates;
+      carryOverSelectedIds = new Set(
+        candidates.filter((item) => !item.template_id).map((item) => item.id)
+      );
+      renderCarryOverModalList();
+    } catch (err) {
+      if (el.carryOverList) {
+        el.carryOverList.innerHTML = `<div class="carryover-empty">불러오기 실패: ${escapeHtml(err.message)}</div>`;
+      }
+      showToast(`최근 7일 항목 조회 실패: ${err.message}`, "⚠️");
+    }
+  }
+
+  async function confirmCarryOverSelection() {
     if (isCarryingOver) return;
+    const selected = getVisibleCarryOverItems().filter((item) => carryOverSelectedIds.has(item.id));
+    if (!selected.length) return;
+
     isCarryingOver = true;
-    const yesterday = PlannerAPI.shiftDateStr(currentDate, -1);
+    updateCarryOverSelectionSummary();
     const targetDate = currentDate;
     try {
       lastUserMutationAt = Date.now();
-      const res = await PlannerAPI.carryOverUntimedFromDate(yesterday, targetDate, schedules);
-      invalidateCarryOverSourceCache(yesterday);
+      selected.forEach((item) => recordLocalMutation(item.id));
+      const res = await PlannerAPI.carryOverSelectedItems(selected, targetDate);
+      res.items.forEach((item) => recordLocalMutation(item.id));
+      invalidateCarryOverSourceCache();
+      invalidateCalendarMonthCache();
+      invalidateSearchIndexCache();
+      el.carryOverModal?.classList.add("hidden");
+
       if (!res.count) {
-        if (targetDate === currentDate) {
-          carryOverCount = 0;
-          updateCarryOverButtonUi();
-        }
-        showToast("어제 남은 미완료 미배치 항목이 없습니다.");
+        await refreshCarryOverCount(targetDate);
+        showToast("이월할 항목이 없습니다.");
         return;
       }
 
@@ -1110,28 +1451,39 @@
           ...res.items
         ]);
         syncSwrCacheIfCurrent(targetDate, schedules);
-        carryOverCount = 0;
-        updateCarryOverButtonUi();
         renderAll();
+        refreshCarryOverCount(targetDate);
       } else {
         PlannerAPI.invalidateScheduleCache(targetDate);
       }
+      markSyncedNow();
 
-      const movedIds = res.items.map((m) => m.id);
-      const undoEntry = pushUndoAction(`어제 미완료 ${res.count}건 이월`, async () => {
-        for (const id of movedIds) {
-          recordLocalMutation(id);
-          await PlannerAPI.patchSchedule(id, { date: yesterday, start_at: null, end_at: null }, targetDate);
+      const snapshots = res.snapshots || [];
+      const undoEntry = pushUndoAction(`최근 7일 미완료 ${res.count}건 이월`, async () => {
+        for (const snap of snapshots) {
+          recordLocalMutation(snap.id);
+          await PlannerAPI.patchSchedule(
+            snap.id,
+            { date: snap.date, start_at: snap.start_at, end_at: snap.end_at },
+            targetDate
+          );
         }
-        invalidateCarryOverSourceCache(yesterday);
+        invalidateCarryOverSourceCache();
+        invalidateCalendarMonthCache();
+        invalidateSearchIndexCache();
         await loadDay(currentDate, false);
       });
 
-      showUndoToast(`어제 미완료 ${res.count}건을 오늘 미배치 목록으로 가져왔습니다.`, "↩️", undoEntry);
+      showUndoToast(
+        `선택한 ${res.count}건을 ${targetDate} 미배치 목록으로 이월했습니다.`,
+        "↩️",
+        undoEntry
+      );
     } catch (err) {
       showToast(`이월 실패: ${err.message}`, "⚠️");
     } finally {
       isCarryingOver = false;
+      updateCarryOverSelectionSummary();
     }
   }
 
@@ -1311,6 +1663,7 @@
       clearTouchDraftSlot();
     }
     carryOverCount = 0;
+    carryOverRoutineCount = 0;
     updateCarryOverButtonUi();
     updateDateDisplay(dateStr);
     selectedEventId = null;
@@ -1416,6 +1769,9 @@
     if (syncCache && PlannerAPI.getSettings().mode === "supabase") {
       PlannerAPI.syncCacheForRecord(record, prevDate);
     }
+    invalidateCalendarMonthCache(record.date || "");
+    if (prevDate) invalidateCalendarMonthCache(prevDate);
+    invalidateSearchIndexCache();
     if (render) {
       renderAll();
       if (record.date === currentDate || prevDate === currentDate) {
@@ -1443,6 +1799,8 @@
               : undefined;
       PlannerAPI.removeFromCacheAfterDelete(id, resolvedHint);
     }
+    invalidateCalendarMonthCache(typeof dateHint === "string" ? dateHint : removedDay?.date || "");
+    invalidateSearchIndexCache();
     if (render) {
       renderAll();
       if (removedDay) refreshCarryOverCount(currentDate);
@@ -1488,7 +1846,11 @@
       const backlogChanged = getScheduleSignature(freshBacklog) !== getScheduleSignature(backlogItems);
       markSyncedNow();
       if (dayChanged || backlogChanged) {
-        if (dayChanged) invalidateCarryOverSourceCache(targetDate);
+        if (dayChanged) {
+          invalidateCarryOverSourceCache(targetDate);
+          invalidateCalendarMonthCache(targetDate);
+        }
+        invalidateSearchIndexCache();
         schedules = fresh;
         backlogItems = freshBacklog;
         renderAll();
@@ -1869,8 +2231,15 @@
                 ? (oldRow.date ?? null)
                 : undefined;
 
-            if (changedDate) invalidateCarryOverSourceCache(changedDate);
-            if (oldDate) invalidateCarryOverSourceCache(oldDate);
+            if (changedDate) {
+              invalidateCarryOverSourceCache(changedDate);
+              invalidateCalendarMonthCache(changedDate);
+            }
+            if (oldDate) {
+              invalidateCarryOverSourceCache(oldDate);
+              invalidateCalendarMonthCache(oldDate);
+            }
+            invalidateSearchIndexCache();
 
             if (changedDate !== undefined && changedDate !== currentDate) {
               PlannerAPI.invalidateScheduleCache(changedDate);
@@ -1955,8 +2324,15 @@
           const date = hasDate ? payload.date : undefined;
           const prevDate = hasPrevDate ? payload.prevDate : undefined;
 
-          if (date) invalidateCarryOverSourceCache(date);
-          if (prevDate) invalidateCarryOverSourceCache(prevDate);
+          if (date) {
+            invalidateCarryOverSourceCache(date);
+            invalidateCalendarMonthCache(date);
+          }
+          if (prevDate) {
+            invalidateCarryOverSourceCache(prevDate);
+            invalidateCalendarMonthCache(prevDate);
+          }
+          invalidateSearchIndexCache();
           if (date !== undefined) PlannerAPI.invalidateScheduleCache(date);
           if (prevDate !== undefined) PlannerAPI.invalidateScheduleCache(prevDate);
 
@@ -2135,6 +2511,8 @@
         }
         if (isBacklog || targetDate === currentDate) renderAll();
       }
+      if (targetDate) invalidateCalendarMonthCache(targetDate);
+      invalidateSearchIndexCache();
       markSyncedNow();
       if (recordUndo) {
         const undoEntry = pushUndoAction(`'${prev.title}' 완료 상태`, async () => {
@@ -2215,6 +2593,194 @@
         });
       }
       showToast(`삭제 실패: ${err.message}`, "⚠️");
+    }
+  }
+
+  function getSkipReasonLine(memo) {
+    return String(memo || "").split(/\r?\n/)[0].trim();
+  }
+
+  async function toggleScheduleSkip(id, reason = "", options = {}) {
+    const { recordUndo = true } = options;
+    const item = findItemById(id);
+    if (!item) return null;
+
+    const wasSkipped = PlannerAPI.isScheduleSkipped(item);
+    const prev = { ...item };
+    const prevDate = item.date ?? null;
+    const cleanReason = String(reason || "").replace(/[\r\n]+/g, " ").trim();
+    const patchPayload = wasSkipped
+      ? { memo: PlannerAPI.clearSkipMemo(item.memo || "") }
+      : { memo: PlannerAPI.skipMemo(item.memo || "", cleanReason), done: false };
+
+    recordLocalMutation(id);
+    const optimistic = PlannerAPI.normalizeScheduleRecord({ ...item, ...patchPayload }, prevDate);
+    upsertRecordInState(optimistic, { prevDate, render: true, syncCache: true });
+
+    try {
+      const updated = await PlannerAPI.patchSchedule(id, patchPayload, prevDate);
+      if (updated) {
+        recordLocalMutation(updated.id);
+        upsertRecordInState(updated, { prevDate, render: true, syncCache: true });
+      }
+      if (prevDate) invalidateCarryOverSourceCache(prevDate);
+      markSyncedNow();
+
+      let undoEntry = null;
+      if (recordUndo) {
+        undoEntry = pushUndoAction(
+          wasSkipped ? `'${prev.title}' 건너뜀 복원` : `'${prev.title}' 건너뛰기`,
+          async () => {
+            recordLocalMutation(id);
+            const reverted = await PlannerAPI.patchSchedule(
+              id,
+              { memo: prev.memo || "", done: Boolean(prev.done) },
+              prevDate
+            );
+            if (reverted) {
+              recordLocalMutation(reverted.id);
+              upsertRecordInState(reverted, { prevDate, render: true, syncCache: true });
+            }
+            if (prevDate) invalidateCarryOverSourceCache(prevDate);
+            markSyncedNow();
+          }
+        );
+      }
+
+      showUndoToast(
+        wasSkipped
+          ? `'${prev.title}' 건너뜀을 복원했습니다.`
+          : `'${prev.title}' 건너뜀${cleanReason ? ` (${cleanReason})` : ""}`,
+        wasSkipped ? "↩️" : "↷",
+        undoEntry
+      );
+      return updated || optimistic;
+    } catch (err) {
+      upsertRecordInState(prev, { prevDate, render: true, syncCache: true });
+      showToast(`건너뛰기 저장 실패: ${err.message}`, "⚠️");
+      return null;
+    }
+  }
+
+  async function postponeScheduleToNextDay(id, options = {}) {
+    const { recordUndo = true } = options;
+    const item = findItemById(id);
+    if (!item) return null;
+
+    const prev = { ...item };
+    const prevDate = item.date ?? null;
+    const baseDate = prevDate || currentDate;
+    const targetDate = PlannerAPI.shiftDateStr(baseDate, 1);
+
+    let nextStartAt = null;
+    let nextEndAt = null;
+    if (item.hasStartAt && item.startMin !== null) {
+      nextStartAt = PlannerAPI.kstMinutesToIso(targetDate, item.startMin);
+      nextEndAt =
+        item.hasEndAt && item.endMin !== null
+          ? PlannerAPI.kstMinutesToIso(targetDate, item.endMin)
+          : null;
+    }
+
+    const patchPayload = {
+      date: targetDate,
+      start_at: nextStartAt,
+      end_at: nextEndAt
+    };
+
+    recordLocalMutation(id);
+    const optimistic = PlannerAPI.normalizeScheduleRecord({ ...item, ...patchPayload }, targetDate);
+    upsertRecordInState(optimistic, { prevDate, render: true, syncCache: true });
+
+    try {
+      const updated = await PlannerAPI.patchSchedule(id, patchPayload, prevDate);
+      if (updated) {
+        recordLocalMutation(updated.id);
+        upsertRecordInState(updated, { prevDate, render: true, syncCache: true });
+      }
+      if (prevDate) invalidateCarryOverSourceCache(prevDate);
+      invalidateCarryOverSourceCache(targetDate);
+      invalidateCalendarMonthCache(targetDate);
+      markSyncedNow();
+
+      let undoEntry = null;
+      if (recordUndo) {
+        undoEntry = pushUndoAction(`'${prev.title}' 내일로 미루기`, async () => {
+          recordLocalMutation(id);
+          const reverted = await PlannerAPI.patchSchedule(
+            id,
+            { date: prevDate, start_at: prev.start_at, end_at: prev.end_at },
+            targetDate
+          );
+          if (reverted) {
+            recordLocalMutation(reverted.id);
+            if (reverted.date === null || reverted.date === currentDate) {
+              upsertRecordInState(reverted, { prevDate: targetDate, render: true, syncCache: true });
+            } else {
+              invalidateCalendarMonthCache(targetDate);
+              invalidateCalendarMonthCache(reverted.date);
+              invalidateSearchIndexCache();
+              await loadDay(reverted.date, false);
+            }
+          }
+          if (prevDate) invalidateCarryOverSourceCache(prevDate);
+          invalidateCarryOverSourceCache(targetDate);
+          markSyncedNow();
+        });
+      }
+
+      showUndoToast(`'${prev.title}'을(를) ${targetDate}로 미뤘습니다.`, "⏭️", undoEntry);
+      return updated || optimistic;
+    } catch (err) {
+      upsertRecordInState(prev, { prevDate: targetDate, render: true, syncCache: true });
+      showToast(`내일로 미루기 실패: ${err.message}`, "⚠️");
+      return null;
+    }
+  }
+
+  async function duplicateScheduleById(id, options = {}) {
+    const { recordUndo = true } = options;
+    const item = findItemById(id);
+    if (!item) return null;
+
+    const targetDate = item.date ?? null;
+    const payload = {
+      date: targetDate,
+      start_at: targetDate === null ? null : item.start_at,
+      end_at: targetDate === null ? null : item.end_at,
+      title: item.title,
+      type: item.type || "schedule",
+      done: false,
+      source: "app",
+      memo: PlannerAPI.clearSkipMemo(item.memo || ""),
+      template_id: null
+    };
+
+    try {
+      recordLocalMutation();
+      const created = await PlannerAPI.createSchedule(payload);
+      recordLocalMutation(created.id);
+      markSyncedNow();
+      if (created.date === null || created.date === currentDate) {
+        upsertRecordInState(created, { render: true, syncCache: true });
+        if (created.date === currentDate && created.hasStartAt && created.type !== "reminder") {
+          selectEventBlock(created.id);
+        }
+      } else {
+        await loadDay(created.date, false);
+      }
+
+      let undoEntry = null;
+      if (recordUndo) {
+        undoEntry = pushUndoAction(`'${created.title}' 복제`, async () => {
+          await deleteScheduleById(created.id, { recordUndo: false, targetDate: created.date });
+        });
+      }
+      showUndoToast(`'${created.title}' 복제됨`, "📋", undoEntry);
+      return created;
+    } catch (err) {
+      showToast(`복제 실패: ${err.message}`, "⚠️");
+      return null;
     }
   }
 
@@ -2333,6 +2899,8 @@
         }
       }
       markSyncedNow();
+      invalidateCalendarMonthCache(targetDate);
+      invalidateSearchIndexCache();
 
       let undoEntry = null;
       if (recordUndo) {
@@ -2375,6 +2943,8 @@
             }
           }
           markSyncedNow();
+          invalidateCalendarMonthCache(targetDate);
+          invalidateSearchIndexCache();
         });
       }
       if (recordUndo && undoEntry && (!hasCustomStart || successToast)) {
@@ -2791,9 +3361,10 @@
         for (const item of untimed) {
           const checkable = isItemCheckable(item);
           const itemDone = isEffectiveDone(item);
+          const isSkipped = PlannerAPI.isScheduleSkipped(item);
           const linkUrl = getItemLinkUrl(item);
           const card = document.createElement("div");
-          card.className = `dock-card ${itemDone ? "is-done" : ""}`;
+          card.className = `dock-card ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
           card.dataset.id = item.id;
           card.dataset.type = item.type;
           card.draggable = true;
@@ -2801,13 +3372,16 @@
           card.innerHTML = `
             <div class="dock-card-top">
               ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-              <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
+              <div class="dock-card-title" title="클릭하여 편집">${isSkipped ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
             </div>
             <div class="dock-card-meta">
               <span>${TYPE_META[item.type]?.label || "일정"}</span>
               <div class="dock-card-actions">
                 ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="mini-btn memo-link-btn" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
                 <button type="button" class="mini-btn place-btn" title="빈 시간에 배치">+ 배치</button>
+                <button type="button" class="mini-btn skip-btn ${isSkipped ? "is-skipped-active" : ""}" title="${isSkipped ? "건너뜀 복원" : "건너뛰기"}" aria-label="${isSkipped ? "건너뜀 복원" : "건너뛰기"}">${isSkipped ? "↩" : "↷"}</button>
+                <button type="button" class="mini-btn postpone-btn" title="내일로 미루기 (+1일)">+1일</button>
+                <button type="button" class="mini-btn dup-btn" title="복제" aria-label="일정 복제">❐</button>
                 <button type="button" class="mini-btn defer-btn" title="나중에 할 일(백로그)로 보관">📦</button>
                 <button type="button" class="mini-btn del del-btn" title="삭제">✕</button>
               </div>
@@ -2831,6 +3405,21 @@
             const startMin = findNextAvailableSlot(30);
             const endMin = liveItem.type === "reminder" ? null : Math.min(1440, startMin + 30);
             await commitScheduleTimeChange(liveItem, startMin, endMin);
+          });
+
+          card.querySelector(".skip-btn").addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggleScheduleSkip(item.id);
+          });
+
+          card.querySelector(".postpone-btn").addEventListener("click", (e) => {
+            e.stopPropagation();
+            postponeScheduleToNextDay(item.id);
+          });
+
+          card.querySelector(".dup-btn").addEventListener("click", (e) => {
+            e.stopPropagation();
+            duplicateScheduleById(item.id);
           });
 
           card.querySelector(".defer-btn").addEventListener("click", () => {
@@ -2911,9 +3500,10 @@
             for (const item of placedFiltered) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
+              const isSkipped = PlannerAPI.isScheduleSkipped(item);
               const linkUrl = getItemLinkUrl(item);
               const card = document.createElement("div");
-              card.className = `dock-card is-placed ${itemDone ? "is-done" : ""}`;
+              card.className = `dock-card is-placed ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
               card.dataset.id = item.id;
               card.dataset.type = item.type;
               card.draggable = true;
@@ -3028,9 +3618,10 @@
             for (const item of backlogSorted) {
               const checkable = isItemCheckable(item);
               const itemDone = isEffectiveDone(item);
+              const isSkipped = PlannerAPI.isScheduleSkipped(item);
               const linkUrl = getItemLinkUrl(item);
               const card = document.createElement("div");
-              card.className = `dock-card is-backlog ${itemDone ? "is-done" : ""}`;
+              card.className = `dock-card is-backlog ${itemDone ? "is-done" : ""} ${isSkipped ? "is-skipped" : ""}`.trim();
               card.dataset.id = item.id;
               card.dataset.type = item.type;
               card.draggable = true;
@@ -3283,6 +3874,7 @@
       const block = document.createElement("div");
       const checkable = isItemCheckable(ev);
       const isDone = isEffectiveDone(ev);
+      const isSkipped = PlannerAPI.isScheduleSkipped(ev);
       block.className = [
         "event-block",
         `type-${ev.type}`,
@@ -3294,6 +3886,7 @@
         isNow ? "is-now" : "",
         isPast ? "is-past" : "",
         isDone ? "is-done" : "",
+        isSkipped ? "is-skipped" : "",
         ev.id === selectedEventId ? "is-selected" : "",
         isFilteredOut ? "is-filtered-out" : ""
       ]
@@ -3355,6 +3948,9 @@
             ${linkUrl ? `<a href="${escapeAttr(linkUrl)}" target="_blank" rel="noopener noreferrer" draggable="false" class="q-btn q-icon q-link" title="링크 열기: ${escapeAttr(linkUrl)}" aria-label="메모 링크 열기">🔗</a>` : ""}
             <button type="button" class="q-btn" data-act="minus15" title="15분 줄이기">-15m</button>
             <button type="button" class="q-btn" data-act="plus15" title="15분 늘리기">+15m</button>
+            <button type="button" class="q-btn q-icon ${isSkipped ? "is-skipped-active" : ""}" data-act="skip" title="${isSkipped ? "건너뜀 복원" : "건너뛰기"}" aria-label="${isSkipped ? "건너뜀 복원" : "건너뛰기"}">${isSkipped ? "↩" : "↷"}</button>
+            <button type="button" class="q-btn" data-act="postpone" title="내일로 미루기 (+1일, 시간 유지)" aria-label="내일로 미루기">+1일</button>
+            <button type="button" class="q-btn q-icon" data-act="duplicate" title="일정 복제" aria-label="일정 복제">❐</button>
             <button type="button" class="q-btn q-icon" data-act="edit" title="편집" aria-label="일정 편집">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
             </button>
@@ -3530,6 +4126,18 @@
 
     if (action === "edit") {
       openEventModal(eventId);
+      return;
+    }
+    if (action === "skip") {
+      await toggleScheduleSkip(eventId);
+      return;
+    }
+    if (action === "postpone") {
+      await postponeScheduleToNextDay(eventId);
+      return;
+    }
+    if (action === "duplicate") {
+      await duplicateScheduleById(eventId);
       return;
     }
     if (action === "delete") {
@@ -5301,6 +5909,9 @@
     try {
       ddays = await PlannerAPI.fetchDdays();
       renderDdayWidget();
+      if (el.calendarPopover && !el.calendarPopover.classList.contains("hidden")) {
+        renderCalendarPopover({ skipFetch: true });
+      }
     } catch {
       // D-Day 조회 실패 시 기존 캐시 유지
     }
@@ -5374,11 +5985,17 @@
         const prev = [...ddays];
         ddays = ddays.filter((d) => d.id !== item.id);
         renderDdayWidget();
+        if (el.calendarPopover && !el.calendarPopover.classList.contains("hidden")) {
+          renderCalendarPopover({ skipFetch: true });
+        }
         try {
           await PlannerAPI.deleteDday(item.id);
         } catch (err) {
           ddays = prev;
           renderDdayWidget();
+          if (el.calendarPopover && !el.calendarPopover.classList.contains("hidden")) {
+            renderCalendarPopover({ skipFetch: true });
+          }
           showToast(`D-Day 삭제 실패: ${err.message}`, "⚠️");
         }
       });
@@ -5777,6 +6394,7 @@
 
   function closeEventModal() {
     closeSnapTimePopover();
+    el.modalSkipReasonBox?.classList.add("hidden");
     el.eventModal?.classList.add("hidden");
     scheduleFlushPendingRealtime();
   }
@@ -5837,6 +6455,10 @@
     el.editDone.checked = false;
     el.editMemo.value = "";
     updateEditMemoLinkPreview();
+    el.modalSkipStatusBanner?.classList.add("hidden");
+    el.eventModalQuickActions?.classList.add("hidden");
+    el.modalSkipReasonBox?.classList.add("hidden");
+    if (el.modalSkipReasonInput) el.modalSkipReasonInput.value = "";
     el.deleteEventModalBtn.classList.add("hidden");
     closeSnapTimePopover();
     syncTimeFieldsVisibility();
@@ -5870,6 +6492,18 @@
     el.editDone.checked = ev.done;
     el.editMemo.value = ev.memo || "";
     updateEditMemoLinkPreview();
+    const isSkipped = PlannerAPI.isScheduleSkipped(ev);
+    if (el.modalSkipStatusBanner) {
+      el.modalSkipStatusBanner.textContent = isSkipped ? `현재 상태: ${getSkipReasonLine(ev.memo)}` : "";
+      el.modalSkipStatusBanner.classList.toggle("hidden", !isSkipped);
+    }
+    el.eventModalQuickActions?.classList.remove("hidden");
+    el.modalSkipReasonBox?.classList.add("hidden");
+    if (el.modalSkipReasonInput) el.modalSkipReasonInput.value = "";
+    if (el.modalSkipBtn) {
+      el.modalSkipBtn.textContent = isSkipped ? "↩ 건너뜀 복원" : "↷ 건너뛰기";
+      el.modalSkipBtn.classList.toggle("is-skipped-active", isSkipped);
+    }
     el.deleteEventModalBtn.classList.remove("hidden");
     closeSnapTimePopover();
     syncTimeFieldsVisibility();
@@ -6275,6 +6909,471 @@
     setActiveSettingsTab(tabKey, scrollEl);
   }
 
+  /* -------------------- 전역 검색 & 빠른 명령 팔레트 -------------------- */
+
+  function escapeRegExp(str = "") {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function highlightSearchMatch(text, tokens = []) {
+    const raw = String(text || "");
+    const cleanTokens = [...new Set((tokens || []).filter(Boolean))].sort((a, b) => b.length - a.length);
+    if (!cleanTokens.length || !raw) return escapeHtml(raw);
+    const re = new RegExp(`(${cleanTokens.map(escapeRegExp).join("|")})`, "ig");
+    let out = "";
+    let lastIdx = 0;
+    let match;
+    while ((match = re.exec(raw)) !== null) {
+      if (match.index > lastIdx) {
+        out += escapeHtml(raw.slice(lastIdx, match.index));
+      }
+      out += `<mark>${escapeHtml(match[0])}</mark>`;
+      lastIdx = match.index + match[0].length;
+      if (match[0].length === 0) break;
+    }
+    if (lastIdx < raw.length) {
+      out += escapeHtml(raw.slice(lastIdx));
+    }
+    return out;
+  }
+
+  function highlightElementBriefly(node) {
+    if (!node) return;
+    node.classList.remove("is-search-highlight");
+    void node.offsetWidth;
+    node.classList.add("is-search-highlight");
+    window.setTimeout(() => {
+      node.classList.remove("is-search-highlight");
+    }, 2000);
+  }
+
+  function getCommandPaletteQuickActions() {
+    const todayStr = PlannerAPI.todayKst();
+    const nextThemeLabel = prefs.theme === "dark" ? "라이트 모드로 전환" : "다크 모드로 전환";
+    return [
+      {
+        kind: "action",
+        id: "act-today",
+        icon: "📅",
+        title: "오늘로 이동",
+        sub: `현재 날짜 → ${todayStr}`,
+        badge: "이동",
+        keywords: "오늘 today 이동 날짜",
+        run: () => loadDay(todayStr)
+      },
+      {
+        kind: "action",
+        id: "act-new",
+        icon: "➕",
+        title: "새 일정 추가",
+        sub: "빈 시간에 새 일정·할 일 등록",
+        badge: "생성",
+        keywords: "새 일정 추가 등록 new event",
+        run: () => {
+          const dur = getDefaultDurationMin();
+          const next = findNextAvailableSlot(dur);
+          openNewEventModal(next, Math.min(1440, next + dur));
+        }
+      },
+      {
+        kind: "action",
+        id: "act-routines",
+        icon: "🔁",
+        title: "반복 루틴 관리",
+        sub: "매일·요일별 반복 루틴 추가/편집",
+        badge: "루틴",
+        keywords: "반복 루틴 관리 routine",
+        run: () => openApiSettingsModal("routines")
+      },
+      {
+        kind: "action",
+        id: "act-settings",
+        icon: "⚙️",
+        title: "플래너 설정 열기",
+        sub: "스냅·테마·위젯·계정 설정",
+        badge: "설정",
+        keywords: "플래너 설정 settings",
+        run: () => openApiSettingsModal("general")
+      },
+      {
+        kind: "action",
+        id: "act-theme",
+        icon: prefs.theme === "dark" ? "☀️" : "🌙",
+        title: "테마 전환",
+        sub: nextThemeLabel,
+        badge: "테마",
+        keywords: "테마 전환 다크 라이트 theme dark light",
+        run: () => {
+          prefs.theme = prefs.theme === "dark" ? "light" : "dark";
+          PlannerAPI.savePrefs(prefs);
+          applyPrefsToUI();
+          showToast(prefs.theme === "light" ? "라이트 모드로 전환했습니다" : "다크 모드로 전환했습니다");
+        }
+      },
+      {
+        kind: "action",
+        id: "act-carryover",
+        icon: "↩️",
+        title: "최근 7일 미완료 선택 이월",
+        sub: "지난 7일 내 남은 일정을 선택해 가져오기",
+        badge: "이월",
+        keywords: "이월 최근 7일 미완료 가져오기 carryover",
+        run: () => openCarryOverModal()
+      }
+    ];
+  }
+
+  function getMergedSearchSchedules() {
+    const byId = new Map();
+    const rangeItems = Array.isArray(searchIndexCache.items) ? searchIndexCache.items : [];
+    for (const item of rangeItems) {
+      if (!item || item.date === currentDate) continue;
+      byId.set(item.id, item);
+    }
+    for (const item of schedules || []) {
+      if (!item) continue;
+      byId.set(item.id, item);
+    }
+    return [...byId.values()];
+  }
+
+  async function ensureSearchRangeLoaded() {
+    const today = PlannerAPI.todayKst();
+    const from = PlannerAPI.shiftDateStr(today, -45);
+    const to = PlannerAPI.shiftDateStr(today, 45);
+    if (
+      searchIndexCache.fetchedAt > 0 &&
+      Date.now() - searchIndexCache.fetchedAt < 20000 &&
+      searchIndexCache.from === from &&
+      searchIndexCache.to === to
+    ) {
+      if (el.cmdPaletteStatus) el.cmdPaletteStatus.textContent = "";
+      return;
+    }
+
+    const token = ++searchFetchToken;
+    if (el.cmdPaletteStatus) {
+      el.cmdPaletteStatus.textContent = `최근/예정 일정(${from} ~ ${to}) 검색 인덱스 불러오는 중...`;
+    }
+    try {
+      const tasks = [PlannerAPI.fetchSchedulesRange(from, to)];
+      const needBacklog = !Array.isArray(backlogItems) || backlogItems.length === 0;
+      if (needBacklog) {
+        tasks.push(PlannerAPI.fetchBacklog().catch(() => null));
+      }
+      const [rangeRows, fetchedBacklog] = await Promise.all(tasks);
+      if (Array.isArray(fetchedBacklog) && fetchedBacklog.length > 0 && backlogItems.length === 0) {
+        backlogItems = fetchedBacklog;
+        renderLeftPanel();
+      }
+      searchIndexCache = {
+        fetchedAt: Date.now(),
+        from,
+        to,
+        items: Array.isArray(rangeRows) ? rangeRows : []
+      };
+      if (
+        token === searchFetchToken &&
+        el.commandPaletteModal &&
+        !el.commandPaletteModal.classList.contains("hidden")
+      ) {
+        if (el.cmdPaletteStatus) el.cmdPaletteStatus.textContent = "";
+        renderCommandPaletteList();
+      }
+    } catch (err) {
+      if (
+        token === searchFetchToken &&
+        el.commandPaletteModal &&
+        !el.commandPaletteModal.classList.contains("hidden") &&
+        el.cmdPaletteStatus
+      ) {
+        el.cmdPaletteStatus.textContent = `일부 일정 불러오기 실패 (${err.message}) · 현재 날짜·백로그만 검색`;
+      }
+    }
+  }
+
+  function buildCommandPaletteSections(query) {
+    const rawQuery = String(query || "").trim();
+    const tokens = rawQuery
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const actions = getCommandPaletteQuickActions();
+    const allSchedules = getMergedSearchSchedules();
+    const allBacklog = Array.isArray(backlogItems) ? backlogItems : [];
+    const allDdays = Array.isArray(ddays) ? ddays : [];
+
+    if (!tokens.length) {
+      const sections = [{ title: "⚡ 빠른 명령", entries: actions }];
+      const curDayEntries = (schedules || []).slice(0, 6).map((item) => ({
+        kind: "schedule",
+        id: `sch-${item.id}`,
+        icon: TYPE_META[item.type]?.icon || "📅",
+        title: item.title,
+        sub: `${item.date} · ${item.hasStartAt ? formatEventTimeShort(item) : "시간 미정"}${
+          PlannerAPI.isScheduleSkipped(item) ? " · 건너뜀" : item.done ? " · 완료" : ""
+        }`,
+        badge: TYPE_META[item.type]?.label || "일정",
+        item
+      }));
+      if (curDayEntries.length) {
+        sections.push({ title: `📅 ${currentDate} 일정`, entries: curDayEntries });
+      }
+      const todayUtc = parseUtcMidnight(PlannerAPI.todayKst());
+      const upcomingDdays = [...allDdays]
+        .sort((a, b) => Math.abs(parseUtcMidnight(a.date) - todayUtc) - Math.abs(parseUtcMidnight(b.date) - todayUtc))
+        .slice(0, 3)
+        .map((d) => {
+          const diff = Math.round((parseUtcMidnight(d.date) - todayUtc) / 86400000);
+          const badge = diff === 0 ? "D-Day" : diff > 0 ? `D-${diff}` : `D+${Math.abs(diff)}`;
+          return {
+            kind: "dday",
+            id: `dday-${d.id}`,
+            icon: d.icon || "⏳",
+            title: d.title,
+            sub: `${d.date}${d.memo ? ` · ${d.memo}` : ""}`,
+            badge,
+            item: d
+          };
+        });
+      if (upcomingDdays.length) {
+        sections.push({ title: "⏳ D-Day", entries: upcomingDdays });
+      }
+      return { sections, tokens };
+    }
+
+    const matchesAllTokens = (haystack) => tokens.every((tk) => haystack.includes(tk));
+
+    const matchedActions = actions.filter((act) =>
+      matchesAllTokens(`${act.title} ${act.sub} ${act.keywords}`.toLowerCase())
+    );
+
+    const curUtc = parseUtcMidnight(currentDate);
+    const matchedSchedules = allSchedules
+      .map((item) => {
+        const titleLower = String(item.title || "").toLowerCase();
+        const memoLower = String(item.memo || "").toLowerCase();
+        const combined = `${titleLower} ${memoLower} ${item.date || ""}`;
+        if (!matchesAllTokens(combined)) return null;
+        const titleMatchScore = tokens.every((tk) => titleLower.includes(tk)) ? 0 : 1;
+        const dateDist = item.date ? Math.abs(parseUtcMidnight(item.date) - curUtc) : 999999999;
+        return { item, titleMatchScore, dateDist };
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        if (a.titleMatchScore !== b.titleMatchScore) return a.titleMatchScore - b.titleMatchScore;
+        if (a.dateDist !== b.dateDist) return a.dateDist - b.dateDist;
+        return String(a.item.title || "").localeCompare(String(b.item.title || ""));
+      })
+      .slice(0, 20)
+      .map(({ item }) => ({
+        kind: "schedule",
+        id: `sch-${item.id}`,
+        icon: TYPE_META[item.type]?.icon || "📅",
+        title: item.title,
+        sub: `${item.date} · ${item.hasStartAt ? formatEventTimeShort(item) : "시간 미정"}${
+          PlannerAPI.isScheduleSkipped(item) ? " · 건너뜀" : item.done ? " · 완료" : ""
+        }${item.memo ? ` · ${String(item.memo).replace(/\s+/g, " ").slice(0, 48)}` : ""}`,
+        badge: item.date === currentDate ? "오늘/선택일" : item.date,
+        item
+      }));
+
+    const matchedBacklog = allBacklog
+      .filter((item) => {
+        const combined = `${item.title || ""} ${item.memo || ""}`.toLowerCase();
+        return matchesAllTokens(combined);
+      })
+      .slice(0, 10)
+      .map((item) => ({
+        kind: "backlog",
+        id: `bl-${item.id}`,
+        icon: "📦",
+        title: item.title,
+        sub: item.memo ? String(item.memo).replace(/\s+/g, " ").slice(0, 60) : "나중에 할 일(백로그)",
+        badge: "백로그",
+        item
+      }));
+
+    const todayUtc = parseUtcMidnight(PlannerAPI.todayKst());
+    const matchedDdays = allDdays
+      .filter((d) => matchesAllTokens(`${d.title || ""} ${d.memo || ""} ${d.date || ""}`.toLowerCase()))
+      .slice(0, 8)
+      .map((d) => {
+        const diff = Math.round((parseUtcMidnight(d.date) - todayUtc) / 86400000);
+        const badge = diff === 0 ? "D-Day" : diff > 0 ? `D-${diff}` : `D+${Math.abs(diff)}`;
+        return {
+          kind: "dday",
+          id: `dday-${d.id}`,
+          icon: d.icon || "⏳",
+          title: d.title,
+          sub: `${d.date}${d.memo ? ` · ${d.memo}` : ""}`,
+          badge,
+          item: d
+        };
+      });
+
+    const sections = [];
+    if (matchedSchedules.length) sections.push({ title: `📅 일정 (${matchedSchedules.length})`, entries: matchedSchedules });
+    if (matchedBacklog.length) sections.push({ title: `📦 나중에 할 일 (${matchedBacklog.length})`, entries: matchedBacklog });
+    if (matchedDdays.length) sections.push({ title: `⏳ D-Day (${matchedDdays.length})`, entries: matchedDdays });
+    if (matchedActions.length) sections.push({ title: "⚡ 빠른 명령", entries: matchedActions });
+
+    return { sections, tokens };
+  }
+
+  function updateCommandPaletteActiveRow() {
+    if (!el.cmdPaletteList) return;
+    const rows = el.cmdPaletteList.querySelectorAll(".cmd-palette-item");
+    rows.forEach((row, idx) => {
+      const active = idx === cmdPaletteActiveIdx;
+      row.classList.toggle("is-active", active);
+      row.setAttribute("aria-selected", String(active));
+      if (active) {
+        row.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function renderCommandPaletteList() {
+    if (!el.cmdPaletteList) return;
+    const query = el.cmdPaletteInput?.value || "";
+    const { sections, tokens } = buildCommandPaletteSections(query);
+    const flat = [];
+    el.cmdPaletteList.innerHTML = "";
+
+    if (!sections.length) {
+      cmdPaletteEntries = [];
+      cmdPaletteActiveIdx = 0;
+      el.cmdPaletteList.innerHTML = `<div class="carryover-empty">'${escapeHtml(query.trim())}'에 일치하는 일정·백로그·D-Day·명령이 없습니다.</div>`;
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const sec of sections) {
+      const titleEl = document.createElement("div");
+      titleEl.className = "cmd-palette-section-title";
+      titleEl.textContent = sec.title;
+      frag.appendChild(titleEl);
+
+      for (const entry of sec.entries) {
+        const idx = flat.length;
+        flat.push(entry);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cmd-palette-item";
+        btn.setAttribute("role", "option");
+        btn.dataset.cmdIdx = String(idx);
+        btn.innerHTML = `
+          <div class="cmd-palette-item-main">
+            <span class="cmd-palette-item-icon">${escapeHtml(entry.icon || "🔎")}</span>
+            <div class="cmd-palette-item-text">
+              <div class="cmd-palette-item-title">${highlightSearchMatch(entry.title, tokens)}</div>
+              <div class="cmd-palette-item-sub">${highlightSearchMatch(entry.sub, tokens)}</div>
+            </div>
+          </div>
+          <span class="cmd-palette-badge">${escapeHtml(entry.badge || "")}</span>
+        `;
+        frag.appendChild(btn);
+      }
+    }
+
+    cmdPaletteEntries = flat;
+    cmdPaletteActiveIdx = clamp(cmdPaletteActiveIdx, 0, Math.max(0, flat.length - 1));
+    el.cmdPaletteList.appendChild(frag);
+    updateCommandPaletteActiveRow();
+  }
+
+  function openCommandPalette() {
+    if (!el.commandPaletteModal) return;
+    closeCalendarPopover();
+    if (el.cmdPaletteInput) el.cmdPaletteInput.value = "";
+    cmdPaletteActiveIdx = 0;
+    renderCommandPaletteList();
+    el.commandPaletteModal.classList.remove("hidden");
+    setTimeout(() => el.cmdPaletteInput?.focus(), 20);
+    void ensureSearchRangeLoaded();
+  }
+
+  function closeCommandPalette() {
+    el.commandPaletteModal?.classList.add("hidden");
+  }
+
+  async function executePaletteItem(entry) {
+    if (!entry) return;
+    closeCommandPalette();
+
+    if (entry.kind === "action") {
+      await entry.run();
+      return;
+    }
+
+    if (entry.kind === "dday") {
+      await loadDay(entry.item.date);
+      showToast(`📅 ${entry.item.date} (${entry.item.title}) 일정으로 이동했습니다.`, entry.item.icon || "⏳");
+      return;
+    }
+
+    if (entry.kind === "backlog") {
+      let prefsChanged = false;
+      if (prefs.showBacklogList === false) {
+        prefs.showBacklogList = true;
+        prefsChanged = true;
+      }
+      if (prefs.backlogCollapsed) {
+        prefs.backlogCollapsed = false;
+        prefsChanged = true;
+      }
+      if (prefsChanged) {
+        PlannerAPI.savePrefs(prefs);
+        applyPrefsToUI();
+        renderLeftPanel();
+      }
+      switchMobileTab("dock");
+      requestAnimationFrame(() => {
+        const escId =
+          typeof CSS !== "undefined" && CSS.escape
+            ? CSS.escape(entry.item.id)
+            : String(entry.item.id).replace(/["\\]/g, "\\$&");
+        const card = el.backlogList?.querySelector(`.dock-card[data-id="${escId}"]`);
+        if (card) {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+          highlightElementBriefly(card);
+        }
+      });
+      return;
+    }
+
+    if (entry.kind === "schedule") {
+      const targetDate = entry.item.date;
+      if (targetDate && targetDate !== currentDate) {
+        await loadDay(targetDate, false);
+      }
+      const live = findItemById(entry.item.id) || entry.item;
+      if (live.hasStartAt) {
+        jumpToSchedule(live);
+      } else {
+        if (prefs.untimedCollapsed) {
+          prefs.untimedCollapsed = false;
+          PlannerAPI.savePrefs(prefs);
+          applyPrefsToUI();
+        }
+        switchMobileTab("dock");
+        requestAnimationFrame(() => {
+          const escId =
+            typeof CSS !== "undefined" && CSS.escape
+              ? CSS.escape(live.id)
+              : String(live.id).replace(/["\\]/g, "\\$&");
+          const card = el.untimedList?.querySelector(`.dock-card[data-id="${escId}"]`);
+          if (card) {
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+            highlightElementBriefly(card);
+          }
+        });
+      }
+    }
+  }
+
   /* -------------------- 이벤트 바인딩 -------------------- */
 
   function bindControls() {
@@ -6614,7 +7713,68 @@
     });
 
     el.carryOverBtn?.addEventListener("click", () => {
-      carryOverYesterdayUntimed();
+      openCarryOverModal();
+    });
+
+    el.carryOverSelectAllCheck?.addEventListener("change", () => {
+      const checked = Boolean(el.carryOverSelectAllCheck.checked);
+      const visible = getVisibleCarryOverItems();
+      for (const item of visible) {
+        if (checked) carryOverSelectedIds.add(item.id);
+        else carryOverSelectedIds.delete(item.id);
+      }
+      renderCarryOverModalList();
+    });
+
+    el.carryOverExcludeRoutinesCheck?.addEventListener("change", () => {
+      renderCarryOverModalList();
+    });
+
+    el.carryOverConfirmBtn?.addEventListener("click", () => {
+      void confirmCarryOverSelection();
+    });
+
+    el.openSearchPaletteBtn?.addEventListener("click", () => {
+      openCommandPalette();
+    });
+
+    el.cmdPaletteInput?.addEventListener("input", () => {
+      cmdPaletteActiveIdx = 0;
+      renderCommandPaletteList();
+    });
+
+    el.cmdPaletteInput?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (cmdPaletteEntries.length > 0) {
+          cmdPaletteActiveIdx = (cmdPaletteActiveIdx + 1) % cmdPaletteEntries.length;
+          updateCommandPaletteActiveRow();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (cmdPaletteEntries.length > 0) {
+          cmdPaletteActiveIdx =
+            (cmdPaletteActiveIdx - 1 + cmdPaletteEntries.length) % cmdPaletteEntries.length;
+          updateCommandPaletteActiveRow();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const selected = cmdPaletteEntries[cmdPaletteActiveIdx];
+        if (selected) void executePaletteItem(selected);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCommandPalette();
+      }
+    });
+
+    el.cmdPaletteList?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const itemBtn = e.target.closest(".cmd-palette-item");
+      if (!itemBtn) return;
+      const idx = Number(itemBtn.dataset.cmdIdx);
+      const entry = cmdPaletteEntries[idx];
+      if (entry) void executePaletteItem(entry);
     });
 
     el.addBacklogForm?.addEventListener("submit", async (e) => {
@@ -6737,6 +7897,9 @@
     });
 
     el.syncNowBtn.addEventListener("click", async () => {
+      invalidateCarryOverSourceCache();
+      invalidateCalendarMonthCache();
+      invalidateSearchIndexCache();
       const ok = await loadDay(currentDate, false);
       if (ok) showToast("일정을 새로고침했습니다.", "🔄");
     });
@@ -6915,6 +8078,9 @@
         el.newDdayTitle.value = "";
         el.addDdayForm.classList.add("hidden");
         renderDdayWidget();
+        if (el.calendarPopover && !el.calendarPopover.classList.contains("hidden")) {
+          renderCalendarPopover({ skipFetch: true });
+        }
         showToast(`⏳ '${title}' D-Day를 추가했습니다.`, icon);
       } catch (err) {
         showToast(`D-Day 추가 실패: ${err.message}`, "⚠️");
@@ -7198,6 +8364,9 @@
             upsertRecordInState(updated, { prevDate: dateHint, render: true, syncCache: true });
           } else if (dateVal) {
             removeRecordFromState(id, dateHint, { render: false, syncCache: true });
+            invalidateCalendarMonthCache(dateVal);
+            invalidateCalendarMonthCache(dateHint);
+            invalidateSearchIndexCache();
             await loadDay(dateVal, false);
           }
           let editUndoEntry = null;
@@ -7220,6 +8389,9 @@
                 upsertRecordInState(reverted, { prevDate: payload.date, render: true, syncCache: true });
               } else if (snapPatch.date) {
                 removeRecordFromState(id, payload.date, { render: false, syncCache: true });
+                invalidateCalendarMonthCache(payload.date || "");
+                invalidateCalendarMonthCache(snapPatch.date);
+                invalidateSearchIndexCache();
                 await loadDay(snapPatch.date, false);
               }
             });
@@ -7250,6 +8422,75 @@
       const target = findItemById(id);
       closeEventModal();
       await deleteScheduleById(id, { targetDate: target ? target.date ?? null : undefined });
+    });
+
+    el.modalSkipBtn?.addEventListener("click", async () => {
+      const id = el.editEventId.value;
+      if (!id) return;
+      const item = findItemById(id);
+      if (!item) return;
+      if (PlannerAPI.isScheduleSkipped(item)) {
+        closeEventModal();
+        await toggleScheduleSkip(id);
+        return;
+      }
+      const willOpen = el.modalSkipReasonBox?.classList.contains("hidden");
+      el.modalSkipReasonBox?.classList.toggle("hidden", !willOpen);
+      if (willOpen) {
+        if (el.modalSkipReasonInput) el.modalSkipReasonInput.value = "";
+        setTimeout(() => el.modalSkipReasonInput?.focus(), 20);
+      }
+    });
+
+    el.modalSkipReasonBox?.querySelectorAll(".skip-reason-chip").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = el.editEventId.value;
+        if (!id) return;
+        const reason = btn.dataset.skipReason || "";
+        closeEventModal();
+        await toggleScheduleSkip(id, reason);
+      });
+    });
+
+    const submitModalSkipReason = async () => {
+      const id = el.editEventId.value;
+      if (!id) return;
+      const reason = el.modalSkipReasonInput?.value?.trim() || "";
+      closeEventModal();
+      await toggleScheduleSkip(id, reason);
+    };
+
+    el.modalSkipConfirmBtn?.addEventListener("click", () => {
+      void submitModalSkipReason();
+    });
+
+    el.modalSkipReasonInput?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        void submitModalSkipReason();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        el.modalSkipReasonBox?.classList.add("hidden");
+      }
+    });
+
+    el.modalSkipCancelBtn?.addEventListener("click", () => {
+      el.modalSkipReasonBox?.classList.add("hidden");
+    });
+
+    el.modalPostponeBtn?.addEventListener("click", async () => {
+      const id = el.editEventId.value;
+      if (!id) return;
+      closeEventModal();
+      await postponeScheduleToNextDay(id);
+    });
+
+    el.modalDuplicateBtn?.addEventListener("click", async () => {
+      const id = el.editEventId.value;
+      if (!id) return;
+      closeEventModal();
+      await duplicateScheduleById(id);
     });
 
     // 빠른 블록 프리셋 편집 & 통합 설정 모달 열기
@@ -7367,6 +8608,8 @@
       pendingRealtimeEvents = [];
       notifiedEventKeys.clear();
       invalidateCarryOverSourceCache();
+      invalidateCalendarMonthCache();
+      invalidateSearchIndexCache();
       updateUndoButton();
       renderAll();
       showToast("로그아웃했습니다.");
@@ -7451,6 +8694,22 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      const isAuthGateOpen = el.authGate && !el.authGate.classList.contains("hidden");
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "k" || e.code === "KeyK") &&
+        !e.altKey &&
+        !isAuthGateOpen
+      ) {
+        e.preventDefault();
+        if (el.commandPaletteModal && !el.commandPaletteModal.classList.contains("hidden")) {
+          closeCommandPalette();
+        } else {
+          openCommandPalette();
+        }
+        return;
+      }
+
       const activeEl = document.activeElement;
       const tag = activeEl?.tagName;
       const inputType = tag === "INPUT" ? String(activeEl.type || "text").toLowerCase() : "";

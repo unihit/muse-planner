@@ -1296,7 +1296,7 @@
     const items = [];
     let cursor = fromStr;
     let guard = 0;
-    while (cursor <= toStr && guard < 31) {
+    while (cursor <= toStr && guard < 400) {
       items.push(...loadLocalSchedules(cursor));
       cursor = shiftDateStr(cursor, 1);
       guard += 1;
@@ -1554,6 +1554,60 @@
       moved.push(updated);
     }
     return { count: moved.length, items: moved };
+  }
+
+  /**
+   * targetDateStr 이전 N일(기본 7일) 동안의 미완료·미건너뜀 일정/할 일을 조회한다.
+   * 배치된 항목과 반복 루틴(template_id) 항목도 포함해 반환하며, UI에서 필터링한다.
+   */
+  async function fetchRecentCarryOverCandidates(targetDateStr, targetItems = [], options = {}) {
+    const days = clampInt(options.days, 1, 30, 7);
+    const fromStr = shiftDateStr(targetDateStr, -days);
+    const toStr = shiftDateStr(targetDateStr, -1);
+    const rawItems = await fetchSchedulesRange(fromStr, toStr);
+    const existingKeys = new Set(
+      (targetItems || []).map((item) => `${item.type}:${String(item.title || "").trim()}`)
+    );
+    const filtered = rawItems.filter((item) => {
+      if (!item || item.done || isScheduleSkipped(item) || item.type === "reminder") return false;
+      const key = `${item.type}:${String(item.title || "").trim()}`;
+      return !existingKeys.has(key);
+    });
+    return filtered.sort((a, b) => {
+      if (a.date !== b.date) return String(b.date || "").localeCompare(String(a.date || ""));
+      if (!a.hasStartAt && b.hasStartAt) return -1;
+      if (a.hasStartAt && !b.hasStartAt) return 1;
+      if (a.hasStartAt && b.hasStartAt && a.startMin !== b.startMin) {
+        return a.startMin - b.startMin;
+      }
+      return String(a.created_at || "").localeCompare(String(b.created_at || ""));
+    });
+  }
+
+  /**
+   * 선택한 항목들을 toDateStr의 미배치 목록(start_at/end_at null)으로 이월하고
+   * 실행 취소(Undo) 복원을 위한 원본 스냅샷 목록을 함께 반환한다.
+   */
+  async function carryOverSelectedItems(selectedItems = [], toDateStr) {
+    const moved = [];
+    const snapshots = [];
+    for (const item of selectedItems || []) {
+      if (!item || !item.id) continue;
+      snapshots.push({
+        id: item.id,
+        date: item.date ?? null,
+        start_at: item.start_at ?? null,
+        end_at: item.end_at ?? null,
+        title: item.title || ""
+      });
+      const updated = await patchSchedule(
+        item.id,
+        { date: toDateStr, start_at: null, end_at: null },
+        item.date
+      );
+      moved.push(updated);
+    }
+    return { count: moved.length, items: moved, snapshots };
   }
 
   /* -------------------- 반복 루틴 템플릿 CRUD & 날짜별 적용 -------------------- */
@@ -2269,6 +2323,8 @@
     deleteSchedule,
     fetchCarryOverCandidates,
     carryOverUntimedFromDate,
+    fetchRecentCarryOverCandidates,
+    carryOverSelectedItems,
     fetchRoutineTemplates,
     createRoutineTemplate,
     patchRoutineTemplate,
