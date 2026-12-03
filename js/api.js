@@ -14,6 +14,9 @@
   const LEGACY_CACHE_PREFIX = "muse_planner_agent_cache_v2_";
   const LEGACY_BACKLOG_CACHE_KEY = "muse_planner_agent_backlog_cache_v1";
   const WIDGETS_STORAGE_PREFIX = "muse_planner_widgets_v2_";
+  const DAILY_STATE_CACHE_PREFIX = "muse_planner_cache_daily_state_v1_";
+  const DAILY_STATE_MIGRATED_PREFIX = "muse_planner_daily_state_migrated_v1_";
+  const POMO_RUNTIME_STORAGE_KEY = "muse_planner_pomodoro_runtime_v1";
   const PREFS_KEY = "muse_planner_ui_prefs_v2";
   const ROUTINE_TEMPLATES_KEY = "muse_planner_routine_templates_v2";
   const ROUTINE_APPLIED_PREFIX = "muse_planner_routine_applied_v2_";
@@ -27,6 +30,7 @@
   const SCHEDULE_COLUMNS =
     "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, created_at, updated_at";
   const DDAY_COLUMNS = "id, title, target_date, icon, memo, created_at, updated_at";
+  const DAILY_STATE_COLUMNS = "date, mit, habit_counts, pomodoro, memo, created_at, updated_at";
 
   const DEFAULT_SETTINGS = {
     mode: "supabase", // 'supabase' | 'local'
@@ -161,6 +165,11 @@
 
   function todayKst() {
     return getKstDateTimeParts(new Date()).date;
+  }
+
+  function getKstDateFromMs(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+    return getKstDateTimeParts(new Date(ms)).date;
   }
 
   function nowKstMinutes() {
@@ -652,17 +661,26 @@
     }
   }
 
-  /* -------------------- 우측 보조 위젯 (로컬 저장) -------------------- */
+  /* -------------------- 우측 보조 위젯 (로컬 저장 + Supabase 일간 동기화) -------------------- */
 
   function normalizeMitList(rawList) {
     const arr = Array.isArray(rawList) ? rawList : [];
     return [0, 1, 2].map((idx) => {
       const item = arr[idx];
+      if (typeof item === "string") {
+        return {
+          slot: idx + 1,
+          text: item.trim(),
+          done: false,
+          scheduleId: null
+        };
+      }
+      const rawScheduleId = item && (item.scheduleId ?? item.schedule_id);
       return {
         slot: idx + 1,
         text: item && typeof item.text === "string" ? item.text : "",
         done: Boolean(item && item.done),
-        scheduleId: item && item.scheduleId ? String(item.scheduleId) : null
+        scheduleId: typeof rawScheduleId === "string" && rawScheduleId.trim() ? rawScheduleId.trim() : null
       };
     });
   }
@@ -681,10 +699,51 @@
 
   function normalizePomodoroStats(raw) {
     const sessions = Number(raw?.sessions);
-    const totalMinutes = Number(raw?.totalMinutes);
+    const totalMinutes = Number(raw?.totalMinutes ?? raw?.total_minutes);
     return {
       sessions: Number.isFinite(sessions) && sessions > 0 ? Math.round(sessions) : 0,
       totalMinutes: Number.isFinite(totalMinutes) && totalMinutes > 0 ? Math.round(totalMinutes) : 0
+    };
+  }
+
+  function createEmptyWidgetsState() {
+    return {
+      memo: "",
+      mitList: normalizeMitList([]),
+      habitCounts: {},
+      pomodoroStats: { sessions: 0, totalMinutes: 0 },
+      updated_at: null
+    };
+  }
+
+  function normalizeWidgetsState(raw) {
+    if (!raw || typeof raw !== "object") return createEmptyWidgetsState();
+    return {
+      memo: typeof raw.memo === "string" ? raw.memo : "",
+      mitList: normalizeMitList(raw.mitList ?? raw.mit),
+      habitCounts: normalizeHabitCounts(raw.habitCounts ?? raw.habit_counts),
+      pomodoroStats: normalizePomodoroStats(raw.pomodoroStats ?? raw.pomodoro),
+      updated_at: raw.updated_at || null
+    };
+  }
+
+  function hasNonEmptyWidgetsState(state) {
+    const norm = normalizeWidgetsState(state);
+    if (norm.memo.trim()) return true;
+    if (norm.mitList.some((m) => m.text.trim() || m.done || m.scheduleId)) return true;
+    if (Object.keys(norm.habitCounts).length > 0) return true;
+    if (norm.pomodoroStats.sessions > 0 || norm.pomodoroStats.totalMinutes > 0) return true;
+    return false;
+  }
+
+  function toDailyStateRow(dateStr, state) {
+    const norm = normalizeWidgetsState(state);
+    return {
+      date: dateStr,
+      mit: norm.mitList,
+      habit_counts: norm.habitCounts,
+      pomodoro: norm.pomodoroStats,
+      memo: norm.memo
     };
   }
 
@@ -693,35 +752,285 @@
     try {
       const raw = localStorage.getItem(key);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        return {
-          memo: typeof parsed.memo === "string" ? parsed.memo : "",
-          mitList: normalizeMitList(parsed.mitList),
-          habitCounts: normalizeHabitCounts(parsed.habitCounts),
-          pomodoroStats: normalizePomodoroStats(parsed.pomodoroStats)
-        };
+        return normalizeWidgetsState(JSON.parse(raw));
       }
     } catch {
       // fallback
     }
-    return {
-      memo: "",
-      mitList: normalizeMitList([]),
-      habitCounts: {},
-      pomodoroStats: { sessions: 0, totalMinutes: 0 }
-    };
+    return createEmptyWidgetsState();
   }
 
   function saveWidgetsState(dateStr, state) {
+    const norm = normalizeWidgetsState(state);
     safeSetItem(
       WIDGETS_STORAGE_PREFIX + dateStr,
       JSON.stringify({
-        memo: state?.memo || "",
-        mitList: normalizeMitList(state?.mitList),
-        habitCounts: normalizeHabitCounts(state?.habitCounts),
-        pomodoroStats: normalizePomodoroStats(state?.pomodoroStats)
+        memo: norm.memo,
+        mitList: norm.mitList,
+        habitCounts: norm.habitCounts,
+        pomodoroStats: norm.pomodoroStats
       })
     );
+  }
+
+  function getCachedDailyWidgetState(dateStr) {
+    if (!dateStr) return null;
+    try {
+      const raw = localStorage.getItem(DAILY_STATE_CACHE_PREFIX + dateStr);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? normalizeWidgetsState(parsed) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function setCachedDailyWidgetState(dateStr, state) {
+    if (!dateStr) return;
+    const norm = normalizeWidgetsState(state);
+    safeSetItem(DAILY_STATE_CACHE_PREFIX + dateStr, JSON.stringify(norm));
+  }
+
+  function clearCachedDailyWidgetState(target = "all") {
+    try {
+      if (target === "all") {
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(DAILY_STATE_CACHE_PREFIX)) toRemove.push(k);
+        }
+        toRemove.forEach((k) => localStorage.removeItem(k));
+        return;
+      }
+      if (typeof target === "string" && target) {
+        localStorage.removeItem(DAILY_STATE_CACHE_PREFIX + target);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function isDailyStateMigrated(dateStr) {
+    try {
+      return Boolean(dateStr && localStorage.getItem(DAILY_STATE_MIGRATED_PREFIX + dateStr) === "1");
+    } catch {
+      return false;
+    }
+  }
+
+  const dailyStateMigrationPromises = new Map();
+  const dailyStateWriteChains = new Map();
+  const dailyStateWriteSeq = new Map();
+
+  async function maybeMigrateTodayLocalWidgetState(sb, dateStr) {
+    if (!dateStr || dateStr !== todayKst() || isDailyStateMigrated(dateStr)) return null;
+    let raw = null;
+    try {
+      raw = localStorage.getItem(WIDGETS_STORAGE_PREFIX + dateStr);
+    } catch {
+      raw = null;
+    }
+    if (!raw) {
+      safeSetItem(DAILY_STATE_MIGRATED_PREFIX + dateStr, "1");
+      return null;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      safeSetItem(DAILY_STATE_MIGRATED_PREFIX + dateStr, "1");
+      return null;
+    }
+    if (!hasNonEmptyWidgetsState(parsed)) {
+      safeSetItem(DAILY_STATE_MIGRATED_PREFIX + dateStr, "1");
+      return null;
+    }
+
+    if (!dailyStateMigrationPromises.has(dateStr)) {
+      const migrationTask = (async () => {
+        const { data, error } = await sb
+          .from("planner_daily_state")
+          .insert(toDailyStateRow(dateStr, parsed))
+          .select(DAILY_STATE_COLUMNS)
+          .single();
+
+        if (!error && data) {
+          safeSetItem(DAILY_STATE_MIGRATED_PREFIX + dateStr, "1");
+          return normalizeWidgetsState(data);
+        }
+        if (error && error.code === "23505") {
+          const { data: existing } = await sb
+            .from("planner_daily_state")
+            .select(DAILY_STATE_COLUMNS)
+            .eq("date", dateStr)
+            .maybeSingle();
+          safeSetItem(DAILY_STATE_MIGRATED_PREFIX + dateStr, "1");
+          return existing ? normalizeWidgetsState(existing) : null;
+        }
+        return null;
+      })().finally(() => {
+        dailyStateMigrationPromises.delete(dateStr);
+      });
+      dailyStateMigrationPromises.set(dateStr, migrationTask);
+    }
+    return dailyStateMigrationPromises.get(dateStr);
+  }
+
+  async function loadDailyWidgetState(dateStr) {
+    const targetDate = dateStr || todayKst();
+    const settings = getSettings();
+    if (settings.mode === "supabase") {
+      await requireSupabaseSession();
+      const sb = await getSupabaseClient();
+      const { data, error } = await sb
+        .from("planner_daily_state")
+        .select(DAILY_STATE_COLUMNS)
+        .eq("date", targetDate)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+
+      if (data) {
+        const normalized = normalizeWidgetsState(data);
+        setCachedDailyWidgetState(targetDate, normalized);
+        return normalized;
+      }
+
+      if (targetDate === todayKst()) {
+        const migrated = await maybeMigrateTodayLocalWidgetState(sb, targetDate);
+        if (migrated) {
+          setCachedDailyWidgetState(targetDate, migrated);
+          return migrated;
+        }
+      }
+
+      const empty = createEmptyWidgetsState();
+      setCachedDailyWidgetState(targetDate, empty);
+      return empty;
+    }
+    return loadWidgetsState(targetDate);
+  }
+
+  async function saveDailyWidgetState(dateStr, state) {
+    const targetDate = dateStr || todayKst();
+    const normalized = normalizeWidgetsState(state);
+    const settings = getSettings();
+    if (settings.mode !== "supabase") {
+      saveWidgetsState(targetDate, normalized);
+      return normalized;
+    }
+
+    setCachedDailyWidgetState(targetDate, normalized);
+    const seq = (dailyStateWriteSeq.get(targetDate) || 0) + 1;
+    dailyStateWriteSeq.set(targetDate, seq);
+
+    const prevChain = dailyStateWriteChains.get(targetDate) || Promise.resolve();
+    const nextChain = prevChain
+      .catch(() => {})
+      .then(async () => {
+        if (seq < (dailyStateWriteSeq.get(targetDate) || 0)) {
+          return getCachedDailyWidgetState(targetDate) || normalized;
+        }
+        await requireSupabaseSession();
+        const sb = await getSupabaseClient();
+        const { data, error } = await sb
+          .from("planner_daily_state")
+          .upsert(toDailyStateRow(targetDate, normalized), { onConflict: "date" })
+          .select(DAILY_STATE_COLUMNS)
+          .single();
+        if (error) throw new Error(error.message);
+        const saved = normalizeWidgetsState(data);
+        if (targetDate === todayKst()) {
+          safeSetItem(DAILY_STATE_MIGRATED_PREFIX + targetDate, "1");
+        }
+        if (seq === (dailyStateWriteSeq.get(targetDate) || 0)) {
+          setCachedDailyWidgetState(targetDate, saved);
+        }
+        return saved;
+      });
+
+    dailyStateWriteChains.set(targetDate, nextChain);
+    nextChain.finally(() => {
+      if (dailyStateWriteChains.get(targetDate) === nextChain) {
+        dailyStateWriteChains.delete(targetDate);
+      }
+    });
+    return nextChain;
+  }
+
+  function loadPomodoroRuntime() {
+    try {
+      const raw = localStorage.getItem(POMO_RUNTIME_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+
+      const mode = parsed.mode === "break" ? "break" : "focus";
+      const durationSec = clampInt(parsed.durationSec, 60, 7200, 25 * 60);
+      const endAtMs =
+        typeof parsed.endAtMs === "number" && Number.isFinite(parsed.endAtMs) && parsed.endAtMs > 0
+          ? parsed.endAtMs
+          : null;
+      const targetScheduleId = typeof parsed.targetScheduleId === "string" ? parsed.targetScheduleId : "";
+      const pausedRemainingSec = endAtMs
+        ? null
+        : typeof parsed.pausedRemainingSec === "number" &&
+            Number.isFinite(parsed.pausedRemainingSec) &&
+            parsed.pausedRemainingSec > 0
+          ? Math.min(durationSec, Math.round(parsed.pausedRemainingSec))
+          : null;
+      const targetScheduleTitle =
+        typeof parsed.targetScheduleTitle === "string" ? parsed.targetScheduleTitle : "";
+      const targetManualEmpty = Boolean(parsed.targetManualEmpty);
+
+      return {
+        mode,
+        durationSec,
+        endAtMs,
+        targetScheduleId,
+        pausedRemainingSec,
+        targetScheduleTitle,
+        targetManualEmpty
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function savePomodoroRuntime(state) {
+    if (!state || typeof state !== "object") return;
+    const durationSec = clampInt(state.durationSec, 60, 7200, 25 * 60);
+    const endAtMs =
+      typeof state.endAtMs === "number" && Number.isFinite(state.endAtMs) && state.endAtMs > 0
+        ? state.endAtMs
+        : null;
+    const pausedRemainingSec = endAtMs
+      ? null
+      : typeof state.pausedRemainingSec === "number" &&
+          Number.isFinite(state.pausedRemainingSec) &&
+          state.pausedRemainingSec > 0
+        ? Math.min(durationSec, Math.round(state.pausedRemainingSec))
+        : null;
+
+    safeSetItem(
+      POMO_RUNTIME_STORAGE_KEY,
+      JSON.stringify({
+        mode: state.mode === "break" ? "break" : "focus",
+        durationSec,
+        endAtMs,
+        targetScheduleId: typeof state.targetScheduleId === "string" ? state.targetScheduleId : "",
+        pausedRemainingSec,
+        targetScheduleTitle: typeof state.targetScheduleTitle === "string" ? state.targetScheduleTitle : "",
+        targetManualEmpty: Boolean(state.targetManualEmpty)
+      })
+    );
+  }
+
+  function clearPomodoroRuntime() {
+    try {
+      localStorage.removeItem(POMO_RUNTIME_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
   }
 
   /* -------------------- 통합 SWR 로컬 캐시 관리 -------------------- */
@@ -913,6 +1222,7 @@
     appliedRoutineDates.clear();
     invalidateScheduleCache("all");
     clearCachedDdays();
+    clearCachedDailyWidgetState("all");
     const sb = await getSupabaseClient();
     const { error } = await sb.auth.signOut();
     if (error) throw new Error(error.message);
@@ -1898,8 +2208,10 @@
   global.PlannerAPI = {
     KST_TIMEZONE,
     SCHEDULE_COLUMNS,
+    DAILY_STATE_COLUMNS,
     uid,
     todayKst,
+    getKstDateFromMs,
     nowKstMinutes,
     shiftDateStr,
     kstMinutesToIso,
@@ -1919,8 +2231,20 @@
     syncPrefsFromCloud,
     getDefaultPresets,
     resetPrefsToDefault,
+    createEmptyWidgetsState,
+    normalizeWidgetsState,
+    hasNonEmptyWidgetsState,
     loadWidgetsState,
     saveWidgetsState,
+    getCachedDailyWidgetState,
+    setCachedDailyWidgetState,
+    clearCachedDailyWidgetState,
+    isDailyStateMigrated,
+    loadDailyWidgetState,
+    saveDailyWidgetState,
+    loadPomodoroRuntime,
+    savePomodoroRuntime,
+    clearPomodoroRuntime,
     normalizeScheduleRecord,
     isScheduleSkipped,
     clearSkipMemo,
