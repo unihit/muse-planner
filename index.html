@@ -121,6 +121,12 @@
                 <span class="is-sat">토</span>
               </div>
               <div id="calDaysGrid" class="cal-days-grid"></div>
+              <div class="cal-pop-legend" aria-hidden="true">
+                <span><i class="cal-dot is-planned"></i>일정</span>
+                <span><i class="cal-dot is-partial"></i>일부완료</span>
+                <span><i class="cal-dot is-all-done"></i>모두완료</span>
+                <span><i class="cal-dot is-dday"></i>D-Day</span>
+              </div>
             </div>
           </div>
         </div>
@@ -187,6 +193,7 @@
 
       <!-- 우측 툴바 -->
       <div class="header-right">
+        <button id="openSearchPaletteBtn" type="button" class="icon-btn search-trigger-btn" title="전역 검색 및 빠른 명령 (Ctrl+K)" aria-label="전역 검색 및 빠른 명령">🔍</button>
         <a href="./stats.html" class="icon-btn" title="월간 리포트" aria-label="월간 통계 보기">📊</a>
         <button id="undoBtn" class="icon-btn" title="실행 취소 (Ctrl+Z)" aria-label="실행 취소" disabled>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -246,7 +253,7 @@
                   <span class="section-chevron" aria-hidden="true">▾</span>
                 </button>
                 <div class="section-title-actions">
-                  <button type="button" id="carryOverBtn" class="mini-btn carry-over-btn hidden" title="어제 완료하지 못한 미배치 할 일을 이 날짜로 가져옵니다">어제 이월</button>
+                  <button type="button" id="carryOverBtn" class="mini-btn carry-over-btn hidden" title="최근 7일 미완료 항목을 선택해 이 날짜로 가져옵니다">최근 이월</button>
                   <span id="untimedCount" class="mini-count">0</span>
                 </div>
               </div>
@@ -654,6 +661,25 @@
           </span>
           <textarea id="editMemo" rows="3" placeholder="세부 메모 또는 URL (링크를 넣으면 카드에 열기 버튼 표시)..."></textarea>
         </label>
+        <div id="modalSkipStatusBanner" class="modal-skip-status hidden"></div>
+        <div id="eventModalQuickActions" class="modal-quick-actions hidden">
+          <button type="button" id="modalSkipBtn" class="btn-secondary btn-xs">↷ 건너뛰기</button>
+          <button type="button" id="modalPostponeBtn" class="btn-secondary btn-xs" title="시간을 유지한 채 다음 날로 이동">⏭ 내일로 (+1일)</button>
+          <button type="button" id="modalDuplicateBtn" class="btn-secondary btn-xs" title="같은 내용으로 일정 복제">❐ 복제</button>
+        </div>
+        <div id="modalSkipReasonBox" class="modal-skip-reason-box hidden">
+          <div class="skip-reason-chips">
+            <button type="button" class="skip-reason-chip" data-skip-reason="컨디션/휴식">컨디션/휴식</button>
+            <button type="button" class="skip-reason-chip" data-skip-reason="일정 변경">일정 변경</button>
+            <button type="button" class="skip-reason-chip" data-skip-reason="시간 부족">시간 부족</button>
+            <button type="button" class="skip-reason-chip" data-skip-reason="">사유 없이</button>
+          </div>
+          <div class="skip-reason-input-row">
+            <input id="modalSkipReasonInput" type="text" placeholder="건너뜀 사유 입력 (선택)..." />
+            <button type="button" id="modalSkipConfirmBtn" class="btn-primary btn-xs">건너뛰기</button>
+            <button type="button" id="modalSkipCancelBtn" class="btn-secondary btn-xs">닫기</button>
+          </div>
+        </div>
         <div class="modal-footer">
           <button type="button" id="deleteEventModalBtn" class="btn-danger hidden">삭제</button>
           <div class="footer-right">
@@ -1046,6 +1072,53 @@
         <div class="footer-right">
           <button type="button" class="btn-primary" data-close="apiModal">닫기</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 최근 7일 미완료 선택 이월 모달 -->
+  <div id="carryOverModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="carryOverModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="carryOverModalTitle">↩ 최근 7일 미완료 선택 이월</h3>
+        <button type="button" class="modal-close" data-close="carryOverModal" aria-label="이월 모달 닫기">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="carryover-toolbar">
+          <label class="inline-check-sm">
+            <input id="carryOverSelectAllCheck" type="checkbox" checked />
+            <span>전체 선택</span>
+          </label>
+          <label class="inline-check-sm">
+            <input id="carryOverExcludeRoutinesCheck" type="checkbox" checked />
+            <span>반복 루틴 제외 <span id="carryOverRoutineCountLabel" class="carryover-routine-count"></span></span>
+          </label>
+        </div>
+        <p id="carryOverHint" class="carryover-hint"></p>
+        <div id="carryOverList" class="carryover-list"></div>
+        <div class="modal-footer">
+          <span id="carryOverSelectedSummary" class="api-note">0개 선택됨</span>
+          <div class="footer-right">
+            <button type="button" class="btn-secondary" data-close="carryOverModal">취소</button>
+            <button type="button" id="carryOverConfirmBtn" class="btn-primary">선택 항목 이월</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 전역 검색 & 빠른 명령 팔레트 -->
+  <div id="commandPaletteModal" class="modal-backdrop cmd-palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="전역 검색 및 빠른 명령">
+    <div class="modal-card cmd-palette-card">
+      <div class="cmd-palette-input-row">
+        <span class="cmd-palette-icon" aria-hidden="true">🔍</span>
+        <input id="cmdPaletteInput" type="text" placeholder="일정·백로그·D-Day 검색 또는 명령 입력..." autocomplete="off" spellcheck="false" />
+        <kbd class="cmd-kbd">ESC</kbd>
+      </div>
+      <div id="cmdPaletteStatus" class="cmd-palette-status"></div>
+      <div id="cmdPaletteList" class="cmd-palette-list" role="listbox"></div>
+      <div class="cmd-palette-footer">
+        <span>↑↓ 이동 · Enter 실행 · ESC 닫기</span>
       </div>
     </div>
   </div>
