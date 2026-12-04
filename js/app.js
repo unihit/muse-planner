@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.4.0";
+  const APP_VERSION = "v1.5.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.5.0",
+      date: "2026-12-04",
+      items: [
+        "타임라인 상단 빠른 블록(프리셋) 바를 기본 숨김으로 전환하고 설정 모달(일반·프리셋 탭)에서 표시 여부를 전환할 수 있도록 개선"
+      ]
+    },
     {
       version: "v1.4.0",
       date: "2026-12-03",
@@ -262,6 +269,7 @@
     cascadeToggleBtn: document.getElementById("cascadeToggleBtn"),
     openRoutinesBtn: document.getElementById("openRoutinesBtn"),
     addEventBtn: document.getElementById("addEventBtn"),
+    presetBar: document.getElementById("presetBar"),
     presetList: document.getElementById("presetList"),
     editPresetsBtn: document.getElementById("editPresetsBtn"),
     timelineScroll: document.getElementById("timelineScroll"),
@@ -421,6 +429,8 @@
     browserNotifyCheck: document.getElementById("browserNotifyCheck"),
     showPlacedListCheck: document.getElementById("showPlacedListCheck"),
     showBacklogListCheck: document.getElementById("showBacklogListCheck"),
+    showPresetBarCheck: document.getElementById("showPresetBarCheck"),
+    showPresetBarPresetTabCheck: document.getElementById("showPresetBarPresetTabCheck"),
     settingsWidgetChecks: document.getElementById("settingsWidgetChecks"),
     resetPresetsBtn: document.getElementById("resetPresetsBtn"),
     resetAllPrefsBtn: document.getElementById("resetAllPrefsBtn"),
@@ -3213,6 +3223,10 @@
     if (el.placedSection) el.placedSection.classList.toggle("hidden", prefs.showPlacedList === false);
     if (el.showBacklogListCheck) el.showBacklogListCheck.checked = prefs.showBacklogList !== false;
     if (el.backlogSection) el.backlogSection.classList.toggle("hidden", prefs.showBacklogList === false);
+    const showPresetBar = Boolean(prefs.showPresetBar);
+    if (el.showPresetBarCheck) el.showPresetBarCheck.checked = showPresetBar;
+    if (el.showPresetBarPresetTabCheck) el.showPresetBarPresetTabCheck.checked = showPresetBar;
+    if (el.presetBar) el.presetBar.classList.toggle("hidden", !showPresetBar);
     [
       [el.untimedSection, el.untimedCollapseBtn, Boolean(prefs.untimedCollapsed)],
       [el.placedSection, el.placedCollapseBtn, Boolean(prefs.placedCollapsed)],
@@ -8019,6 +8033,19 @@
       applyPrefsToUI();
       renderAll();
       showToast(prefs.showBacklogList ? "나중에 할 일(백로그)을 표시합니다." : "나중에 할 일(백로그)을 숨겼습니다.");
+    });
+
+    const setShowPresetBar = (visible) => {
+      prefs.showPresetBar = Boolean(visible);
+      PlannerAPI.savePrefs(prefs);
+      applyPrefsToUI();
+      showToast(prefs.showPresetBar ? "빠른 블록 바를 표시합니다." : "빠른 블록 바를 숨겼습니다.", "⚡");
+    };
+
+    [el.showPresetBarCheck, el.showPresetBarPresetTabCheck].forEach((checkbox) => {
+      checkbox?.addEventListener("change", (e) => {
+        setShowPresetBar(e.target.checked);
+      });
     });
 
     [

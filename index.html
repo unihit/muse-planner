@@ -338,7 +338,7 @@
         </div>
 
         <!-- 빠른 프리셋 바 -->
-        <div class="preset-bar">
+        <div id="presetBar" class="preset-bar hidden">
           <span class="preset-label">빠른 블록:</span>
           <div id="presetList" class="preset-list"></div>
           <button id="editPresetsBtn" class="preset-add-btn" title="커스텀 블록 프리셋 추가/편집">+ 커스텀</button>
@@ -872,6 +872,19 @@
             </div>
           </div>
 
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>빠른 블록 바</strong>
+              <span>타임라인 상단에 빠른 블록 프리셋 바 표시</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="showPresetBarCheck" type="checkbox" />
+                <span>표시</span>
+              </label>
+            </div>
+          </div>
+
           <div class="settings-row settings-row-col">
             <div class="settings-row-info">
               <strong>우측 패널 위젯 표시</strong>
@@ -980,6 +993,18 @@
             <h4>⚡ 빠른 블록 프리셋 관리</h4>
             <button type="button" id="resetPresetsBtn" class="btn-secondary btn-xs">기본값 복원</button>
           </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>타임라인에 빠른 블록 바 표시</strong>
+              <span>필요할 때만 타임라인 상단에 빠른 블록 프리셋 바를 띄웁니다.</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="showPresetBarPresetTabCheck" type="checkbox" />
+                <span>표시</span>
+              </label>
+            </div>
+          </div>
           <div id="presetManageList" class="preset-manage-list"></div>
           <form id="addPresetForm" class="preset-add-form">
             <input id="presetEditId" type="hidden" value="" />
@@ -1063,7 +1088,7 @@
         <section class="settings-section" id="settingsVersionSection">
           <div class="settings-section-head">
             <h4>ℹ️ 앱 정보 &amp; 업데이트 내역</h4>
-            <span id="appVersionBadge" class="version-badge">v1.4.0</span>
+            <span id="appVersionBadge" class="version-badge">v1.5.0</span>
           </div>
 
           <details id="changelogDetails" class="version-changelog-details">
@@ -1076,7 +1101,7 @@
 
       <div class="modal-footer settings-modal-footer">
         <div class="settings-footer-meta">
-          <span id="settingsFooterVersion" class="settings-footer-version">v1.4.0</span>
+          <span id="settingsFooterVersion" class="settings-footer-version">v1.5.0</span>
           <span class="api-note">모든 설정은 변경 즉시 자동 저장됩니다.</span>
         </div>
         <div class="footer-right">
@@ -1153,8 +1178,8 @@
   <!-- 토스트 알림 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="./js/api.js?v=20261203-04"></script>
-  <script src="./js/app.js?v=20261203-04"></script>
+  <script src="./js/api.js?v=20261204-01"></script>
+  <script src="./js/app.js?v=20261204-01"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {
