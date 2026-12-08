@@ -156,6 +156,43 @@ export async function createVapidAuthHeader(
   return `vapid t=${signingInput}.${signaturePart}, k=${publicKeyB64Url}`;
 }
 
+const MAX_WEBPUSH_PLAINTEXT_BYTES = 3993;
+
+const ALLOWED_PUSH_EXACT_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'updates-autopush.stage.mozaws.net',
+  'updates-autopush.dev.mozaws.net',
+]);
+
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  '.push.apple.com',
+  '.notify.windows.com',
+  '.push.samsungosp.com',
+  '.push.services.mozilla.com',
+  '.webpush.naver.com',
+  '.push.opera.com',
+  '.push.brave.com',
+  '.push.vivaldi.com',
+];
+
+export function isAllowedWebPushEndpoint(endpoint: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(String(endpoint || '').trim());
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.port && url.port !== '443') return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (!host) return false;
+  if (ALLOWED_PUSH_EXACT_HOSTS.has(host)) return true;
+  return ALLOWED_PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+}
+
 export async function encryptWebPushPayload(
   plaintext: Uint8Array,
   uaPublicB64Url: string,
@@ -165,6 +202,9 @@ export async function encryptWebPushPayload(
     asKeyPair?: CryptoKeyPair;
   },
 ): Promise<Uint8Array<ArrayBuffer>> {
+  if (plaintext.byteLength > MAX_WEBPUSH_PLAINTEXT_BYTES) {
+    throw new Error('Web Push payload exceeds 4096-byte RFC 8291 limit.');
+  }
   const uaPublicBytes = base64UrlDecode(uaPublicB64Url);
   if (uaPublicBytes.byteLength !== 65 || uaPublicBytes[0] !== 0x04) {
     throw new Error('Invalid subscriber p256dh public key.');
@@ -263,6 +303,14 @@ export async function sendWebPush(
   vapid: VapidConfig,
   options: SendWebPushOptions = {},
 ): Promise<SendWebPushResult> {
+  if (!isAllowedWebPushEndpoint(subscription.endpoint)) {
+    return {
+      ok: false,
+      status: 400,
+      expired: false,
+      errorText: 'Unsupported push endpoint host',
+    };
+  }
   const plaintext = textEncoder.encode(JSON.stringify(payloadObj));
   const encryptedBody = await encryptWebPushPayload(
     plaintext,
@@ -292,8 +340,19 @@ export async function sendWebPush(
     method: 'POST',
     headers,
     body: encryptedBody,
+    redirect: 'manual',
     signal: AbortSignal.timeout(8000),
   });
+
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    return {
+      ok: false,
+      status: res.status,
+      expired: false,
+      errorText: `HTTP ${res.status} redirect rejected`,
+    };
+  }
 
   if (res.ok) {
     await res.body?.cancel().catch(() => {});

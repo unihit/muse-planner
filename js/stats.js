@@ -105,10 +105,18 @@
     if (rate >= 50) return 'var(--amber)';
     return 'var(--coral)';
   }
+  function getCreatedKstDate(tpl) {
+    if (!tpl || !tpl.created_at) return null;
+    const ms = Date.parse(tpl.created_at);
+    if (!Number.isFinite(ms)) return null;
+    const ymd = api.getKstDateFromMs(ms);
+    return /^\d{4}-\d{2}-\d{2}$/.test(ymd) ? ymd : null;
+  }
+
   function computeRoutineAnalytics(today, days) {
     const recordsByTemplate = new Map();
     for (const item of items) {
-      if (!item.template_id || !item.date || item.date > today || item.type === 'reminder') continue;
+      if (!item.template_id || !item.date || item.date > today || !eligible(item)) continue;
       let dateMap = recordsByTemplate.get(item.template_id);
       if (!dateMap) {
         dateMap = new Map();
@@ -124,6 +132,7 @@
       if (!tpl || !tpl.id) continue;
       templateById.set(tpl.id, tpl);
       if (tpl.type === 'reminder') continue;
+      if (tpl.type === 'schedule' && prefs.trackScheduleDone === false) continue;
       const hasRecords = recordsByTemplate.has(tpl.id);
       if (tpl.enabled === false && !hasRecords) continue;
       descriptors.push({
@@ -133,6 +142,7 @@
         start_time: tpl.start_time || null,
         skip_holidays: Boolean(tpl.skip_holidays),
         enabled: tpl.enabled !== false,
+        createdDate: getCreatedKstDate(tpl),
         recordedOnly: false
       });
     }
@@ -148,29 +158,31 @@
         start_time: rep.hasStartAt ? api.minutesToHhmm(rep.startMin) : null,
         skip_holidays: false,
         enabled: false,
+        createdDate: null,
         recordedOnly: true
       });
     }
     const routines = descriptors.map((desc) => {
       const dateMap = recordsByTemplate.get(desc.id) || new Map();
-      const scheduledDates = [];
+      const scheduledSet = new Set();
       let holidayExcludedCount = 0;
       if (desc.enabled && !desc.recordedOnly) {
         for (let day = 1; day <= days; day += 1) {
           const date = `${month}-${String(day).padStart(2, '0')}`;
           if (date > today) break;
           if (!desc.weekdays.includes(weekdayOf(date))) continue;
+          if (desc.createdDate && date < desc.createdDate) continue;
           if (desc.skip_holidays && Boolean(holidayNameOf(date))) {
             holidayExcludedCount += 1;
             continue;
           }
-          scheduledDates.push(date);
-        }
-      } else {
-        for (const d of [...dateMap.keys()].sort()) {
-          if (d <= today) scheduledDates.push(d);
+          scheduledSet.add(date);
         }
       }
+      for (const d of dateMap.keys()) {
+        if (d <= today) scheduledSet.add(d);
+      }
+      const scheduledDates = [...scheduledSet].sort();
       const statusByDate = new Map();
       let doneCount = 0;
       let skippedCount = 0;
@@ -432,7 +444,8 @@
   }
   function renderDetail(rowsOverride) {
     const today = getToday();
-    const rows = rowsOverride || rowsOn(selected);
+    const rawRows = rowsOverride || rowsOn(selected);
+    const rows = typeof api.sortSchedules === 'function' ? api.sortSchedules([...rawRows]) : rawRows;
     const stats = statistics(rows);
     $('detailTitle').textContent = DETAIL_DATE_FORMATTER.format(new Date(`${selected}T12:00:00+09:00`)) + (selected === today ? ' · 오늘' : '');
     $('detailSummary').textContent = selected > today ? `예정된 항목 ${rows.length}개 · 완료율 집계 전` : summary(stats);
@@ -624,6 +637,11 @@
     try {
       const mode = api.getSettings().mode;
       $('dataMode').textContent = mode === 'local' ? '로컬 기록' : '계정 기록';
+      if (mode === 'supabase' && typeof api.syncPrefsFromCloud === 'function') {
+        await api.syncPrefsFromCloud().catch(() => null);
+        if (id !== requestId) return;
+        prefs = api.getPrefs();
+      }
       // A single month never exceeds the local adapter's 31-day range limit.
       const last = lastDay(month);
       const [scheduleResult, routineResult] = await Promise.all([

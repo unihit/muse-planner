@@ -35,7 +35,6 @@
   --purple-ink: #d8b4fe;
 
   --radius-lg: 18px;
-  --radius: 12px;
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 24px 48px -34px rgba(0, 0, 0, 0.9);
@@ -181,8 +180,8 @@ button:disabled {
   padding: 12px 28px;
   border-bottom: 1px solid var(--line-soft);
   background: color-mix(in srgb, var(--bg) 78%, transparent);
-  -webkit-backdrop-filter: blur(16px) saturate(160%);
-  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  backdrop-filter: blur(8px) saturate(140%);
 }
 
 .back-link {
@@ -1449,7 +1448,7 @@ main {
 .error button {
   padding: 8px 14px;
   border-radius: 10px;
-  background: var(--coral);
+  background: #e11d48;
   color: #fff;
   font-size: 12.5px;
   font-weight: 650;
@@ -1576,12 +1575,19 @@ main {
 
   .month-controls {
     width: auto;
+    max-width: 100%;
     align-self: flex-start;
   }
 
   #reportMonth {
-    flex: none;
-    font-size: 14px;
+    min-width: 0;
+    flex: 1 1 auto;
+    font-size: 16px;
+  }
+
+  #reportActionDialog input,
+  #reportActionDialog textarea {
+    font-size: 16px;
   }
 
   .card {
@@ -1632,11 +1638,25 @@ main {
     gap: 4px;
   }
 
-  .calendar button,
   .calendar .blank {
     min-height: 64px;
-    padding: 7px 6px 6px;
+    padding: 5px 4px;
     border-radius: 10px;
+  }
+
+  .calendar button {
+    min-height: 64px;
+    padding: 5px 4px;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .calendar button.today .day-number {
+    min-width: 19px;
+    height: 19px;
+    padding: 0 4px;
+    margin: -2px 0 0 -2px;
+    border-radius: 6px;
   }
 
   .day-number {
@@ -1645,6 +1665,11 @@ main {
 
   .day-ratio {
     font-size: 10px;
+  }
+
+  .day-skip {
+    display: block;
+    margin: 2px 0 0;
   }
 
   .item-list li {

@@ -88,6 +88,7 @@ interface NotificationActionToken {
   id: string
   uid: string
   exp: number
+  st?: string | null
 }
 
 const DEFAULT_PUSH_SETTINGS: Omit<PushSettingsRow, 'user_id'> = {
@@ -274,10 +275,17 @@ function readPublicVapidKey(): string {
   return (Deno.env.get('VAPID_PUBLIC_KEY') ?? '').trim()
 }
 
+function getActionSigningSecret(): string {
+  const explicit = (Deno.env.get('PUSH_ACTION_SECRET') ?? '').trim()
+  if (explicit) return explicit
+  const cronSecret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  return cronSecret ? `action-v1:${cronSecret}` : ''
+}
+
 async function getVapidConfig(): Promise<VapidConfig> {
   const publicKey = readPublicVapidKey()
   const privateKeyRaw = (Deno.env.get('VAPID_PRIVATE_KEY') ?? '').trim()
-  const subject = (Deno.env.get('VAPID_SUBJECT') ?? 'mailto:planner@muse-planner.local').trim()
+  const subject = (Deno.env.get('VAPID_SUBJECT') ?? '').trim() || 'mailto:planner@muse-planner.app'
 
   if (!publicKey || !privateKeyRaw) {
     throw new ApiError(
@@ -449,6 +457,12 @@ function matchesScope(ev: ScheduleRow, scope: PushSettingsRow['target_scope']): 
   return true
 }
 
+function truncateCodePoints(value: string, maxChars: number): string {
+  const chars = Array.from(String(value || ''))
+  if (chars.length <= maxChars) return chars.join('')
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`
+}
+
 function firstCleanMemoLine(memo: string | null | undefined): string {
   const cleaned = String(memo || '').replace(SKIP_LINE_RE, '')
   const line = cleaned
@@ -456,7 +470,7 @@ function firstCleanMemoLine(memo: string | null | undefined): string {
     .map((l) => l.trim())
     .find((l) => Boolean(l))
   if (!line) return ''
-  return line.length > 72 ? `${line.slice(0, 71)}…` : line
+  return truncateCodePoints(line, 72)
 }
 
 async function buildScheduleNotificationPayload(
@@ -485,9 +499,10 @@ async function buildScheduleNotificationPayload(
         ? `🔔 알림: ${starPrefix}${ev.title}`
         : `📅 시작: ${starPrefix}${ev.title}`
   }
+  title = truncateCodePoints(title, 100)
 
   const memoPreview = firstCleanMemoLine(ev.memo)
-  const body = memoPreview ? `${timeLabel} · ${memoPreview}` : timeLabel
+  const body = truncateCodePoints(memoPreview ? `${timeLabel} · ${memoPreview}` : timeLabel, 200)
   const tag = `muse-sched-${ev.id}-${startMs}-${offsetMin}`
   const url = `./?date=${encodeURIComponent(ev.date)}&focus=${encodeURIComponent(ev.id)}`
 
@@ -499,13 +514,13 @@ async function buildScheduleNotificationPayload(
     if (ev.type !== 'reminder') {
       actions.push({ action: 'complete', title: '✅ 완료' })
       actionTokens.complete = await signActionToken(
-        { act: 'complete', id: ev.id, uid: userId, exp },
+        { act: 'complete', id: ev.id, uid: userId, exp, st: ev.start_at },
         actionSecret,
       )
     }
     actions.push({ action: 'snooze10', title: '⏰ +10분' })
     actionTokens.snooze10 = await signActionToken(
-      { act: 'snooze10', id: ev.id, uid: userId, exp },
+      { act: 'snooze10', id: ev.id, uid: userId, exp, st: ev.start_at },
       actionSecret,
     )
   }
@@ -523,7 +538,11 @@ async function buildScheduleNotificationPayload(
 }
 
 async function buildMorningBriefingPayload(todayKst: string) {
-  const [{ data: schedRows }, { data: dailyState }, { data: ddayRows }] = await Promise.all([
+  const [
+    { data: schedRows, error: schedErr },
+    { data: dailyState, error: dailyErr },
+    { data: ddayRows, error: ddayErr },
+  ] = await Promise.all([
     db()
       .from('schedules')
       .select('id, date, start_at, end_at, title, type, done, memo, important')
@@ -540,6 +559,10 @@ async function buildMorningBriefingPayload(todayKst: string) {
       .order('target_date', { ascending: true })
       .limit(3),
   ])
+
+  if (schedErr || dailyErr || ddayErr) {
+    throw new ApiError(500, 'DB_ERROR', '아침 브리핑 데이터를 조회하지 못했습니다.')
+  }
 
   const active = ((Array.isArray(schedRows) ? schedRows : []) as ScheduleRow[]).filter(
     (s) => !SKIP_LINE_RE.test(String(s.memo ?? '')),
@@ -569,10 +592,12 @@ async function buildMorningBriefingPayload(todayKst: string) {
     }
   }
 
-  const title =
+  const title = truncateCodePoints(
     active.length > 0
       ? `☀️ 오늘 일정 ${active.length}건${importantCount > 0 ? ` (★${importantCount})` : ''}`
-      : '☀️ 오늘 등록된 일정이 없습니다'
+      : '☀️ 오늘 등록된 일정이 없습니다',
+    100,
+  )
 
   const parts: string[] = []
   if (firstTimed?.start_at) {
@@ -589,7 +614,10 @@ async function buildMorningBriefingPayload(todayKst: string) {
 
   return {
     title,
-    body: parts.length ? parts.join(' · ') : '오늘 하루 일정을 가볍게 정리해 보세요!',
+    body: truncateCodePoints(
+      parts.length ? parts.join(' · ') : '오늘 하루 일정을 가볍게 정리해 보세요!',
+      200,
+    ),
     tag: `muse-digest-morning-${todayKst}`,
     url: `./?date=${encodeURIComponent(todayKst)}`,
     date: todayKst,
@@ -598,10 +626,14 @@ async function buildMorningBriefingPayload(todayKst: string) {
 }
 
 async function buildEveningSummaryPayload(todayKst: string, includeWhenAllDone = false) {
-  const { data: schedRows } = await db()
+  const { data: schedRows, error: schedErr } = await db()
     .from('schedules')
     .select('id, date, start_at, title, type, done, memo, important')
     .eq('date', todayKst)
+
+  if (schedErr) {
+    throw new ApiError(500, 'DB_ERROR', '저녁 리마인더 데이터를 조회하지 못했습니다.')
+  }
 
   const eligible = ((Array.isArray(schedRows) ? schedRows : []) as ScheduleRow[]).filter(
     (s) => s.type !== 'reminder' && !SKIP_LINE_RE.test(String(s.memo ?? '')),
@@ -626,10 +658,12 @@ async function buildEveningSummaryPayload(todayKst: string, includeWhenAllDone =
   if (remaining === 0) {
     if (!includeWhenAllDone) return null
     return {
-      title:
+      title: truncateCodePoints(
         total > 0
           ? `🌙 오늘 일정을 모두 완료했습니다! (${doneCount}/${total})`
           : '🌙 오늘 미완료 일정이 없습니다',
+        100,
+      ),
       body: '하루 마무리를 점검하거나 내일 일정을 미리 확인해 보세요.',
       tag: `muse-digest-evening-${todayKst}`,
       url: `./?date=${encodeURIComponent(todayKst)}`,
@@ -645,8 +679,8 @@ async function buildEveningSummaryPayload(todayKst: string, includeWhenAllDone =
   const suffix = remaining > 2 ? ` 외 ${remaining - 2}건` : ''
 
   return {
-    title: `🌙 미완료 일정 ${remaining}건 남음 (${doneCount}/${total} · ${pct}%)`,
-    body: `${previewNames}${suffix}`,
+    title: truncateCodePoints(`🌙 미완료 일정 ${remaining}건 남음 (${doneCount}/${total} · ${pct}%)`, 100),
+    body: truncateCodePoints(`${previewNames}${suffix}`, 200),
     tag: `muse-digest-evening-${todayKst}`,
     url: `./?date=${encodeURIComponent(todayKst)}`,
     date: todayKst,
@@ -663,6 +697,9 @@ async function deliverToSubscriptions(
   let failed = 0
   let expiredRemoved = 0
   const errors: string[] = []
+  const succeededIds: string[] = []
+  const expiredIds: string[] = []
+  const errorUpdates: Array<{ id: string; errorText: string }> = []
 
   await Promise.all(
     subs.map(async (sub) => {
@@ -680,40 +717,69 @@ async function deliverToSubscriptions(
 
         if (result.ok) {
           delivered += 1
-          await db()
-            .from('planner_push_subscriptions')
-            .update({
-              last_success_at: new Date().toISOString(),
-              last_error: null,
-            })
-            .eq('id', sub.id)
+          succeededIds.push(sub.id)
           return
         }
 
         failed += 1
         if (result.expired) {
           expiredRemoved += 1
-          await db().from('planner_push_subscriptions').delete().eq('id', sub.id)
+          expiredIds.push(sub.id)
         } else {
-          await db()
-            .from('planner_push_subscriptions')
-            .update({ last_error: result.errorText })
-            .eq('id', sub.id)
+          errorUpdates.push({ id: sub.id, errorText: result.errorText })
         }
-        errors.push(`${sub.device_label}: ${result.errorText}`)
+        const safeStatus = result.status > 0 ? `HTTP ${result.status}` : '전송 오류'
+        errors.push(`${sub.device_label}: ${safeStatus}`)
       } catch (err) {
         failed += 1
         const msg = err instanceof Error ? err.message : 'Send failed'
-        errors.push(`${sub.device_label}: ${msg}`)
-        await db()
-          .from('planner_push_subscriptions')
-          .update({ last_error: msg.slice(0, 300) })
-          .eq('id', sub.id)
+        errorUpdates.push({ id: sub.id, errorText: msg.slice(0, 300) })
+        errors.push(`${sub.device_label}: 전송 실패`)
       }
     }),
   )
 
-  return { delivered, failed, expiredRemoved, errors }
+  try {
+    if (succeededIds.length > 0) {
+      await db()
+        .from('planner_push_subscriptions')
+        .update({
+          last_success_at: new Date().toISOString(),
+          last_error: null,
+        })
+        .in('id', succeededIds)
+    }
+    if (expiredIds.length > 0) {
+      await db()
+        .from('planner_push_subscriptions')
+        .delete()
+        .in('id', expiredIds)
+    }
+    if (errorUpdates.length > 0) {
+      await Promise.all(
+        errorUpdates.map((item) =>
+          db()
+            .from('planner_push_subscriptions')
+            .update({ last_error: item.errorText })
+            .eq('id', item.id),
+        ),
+      )
+    }
+  } catch (dbErr) {
+    console.error('deliverToSubscriptions DB status update failed', dbErr)
+  }
+
+  return { delivered, failed, expiredRemoved, expiredIds, errors }
+}
+
+function pruneExpiredSubs(userSubs: PushSubscriptionRow[], expiredIds: string[]) {
+  if (!expiredIds.length) return
+  const expiredSet = new Set(expiredIds)
+  for (let i = userSubs.length - 1; i >= 0; i -= 1) {
+    if (expiredSet.has(userSubs[i].id)) {
+      userSubs.splice(i, 1)
+    }
+  }
 }
 
 async function handleTestPush(req: Request, body: Record<string, unknown>) {
@@ -724,6 +790,10 @@ async function handleTestPush(req: Request, body: Record<string, unknown>) {
     typeof body.subscriptionId === 'string' && body.subscriptionId.trim()
       ? body.subscriptionId.trim()
       : null
+
+  if (subscriptionId && !UUID_RE.test(subscriptionId)) {
+    throw new ApiError(400, 'VALIDATION_ERROR', '유효한 구독 ID가 아닙니다.')
+  }
 
   let query = db()
     .from('planner_push_subscriptions')
@@ -761,7 +831,10 @@ async function handleTestPush(req: Request, body: Record<string, unknown>) {
 
   return jsonResponse({
     ok: res.delivered > 0,
-    ...res,
+    delivered: res.delivered,
+    failed: res.failed,
+    expiredRemoved: res.expiredRemoved,
+    errors: res.errors,
   })
 }
 
@@ -799,24 +872,38 @@ async function handleTestDigest(req: Request, body: Record<string, unknown>) {
   return jsonResponse({
     ok: res.delivered > 0,
     digestType,
-    ...res,
+    delivered: res.delivered,
+    failed: res.failed,
+    expiredRemoved: res.expiredRemoved,
+    errors: res.errors,
   })
 }
 
 async function handleNotificationAction(body: Record<string, unknown>) {
   const rawToken = typeof body.token === 'string' ? body.token.trim() : ''
-  const secret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
-  if (!secret) {
+  const primarySecret = getActionSigningSecret()
+  const fallbackSecret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  if (!primarySecret && !fallbackSecret) {
     throw new ApiError(500, 'CONFIG_ERROR', 'PUSH_CRON_SECRET가 설정되지 않았습니다.')
   }
 
-  const verified = await verifyActionToken<NotificationActionToken & Record<string, unknown>>(
-    rawToken,
-    secret,
-  )
+  let verified = primarySecret
+    ? await verifyActionToken<NotificationActionToken & Record<string, unknown>>(
+        rawToken,
+        primarySecret,
+      )
+    : null
+  if (!verified && fallbackSecret && fallbackSecret !== primarySecret) {
+    verified = await verifyActionToken<NotificationActionToken & Record<string, unknown>>(
+      rawToken,
+      fallbackSecret,
+    )
+  }
+
   if (
     !verified ||
     !UUID_RE.test(String(verified.id || '')) ||
+    !UUID_RE.test(String(verified.uid || '')) ||
     (verified.act !== 'complete' && verified.act !== 'snooze10')
   ) {
     throw new ApiError(401, 'UNAUTHORIZED', '유효하지 않거나 만료된 알림 액션 토큰입니다.')
@@ -837,6 +924,12 @@ async function handleNotificationAction(body: Record<string, unknown>) {
 
   const row = existing as ScheduleRow
   if (verified.act === 'complete') {
+    if (row.type === 'reminder') {
+      throw new ApiError(400, 'UNSUPPORTED_ACTION', '알림(reminder) 항목은 완료 처리할 수 없습니다.')
+    }
+    if (row.done) {
+      return jsonResponse({ ok: true, action: 'complete', id: row.id, date: row.date, skipped: true })
+    }
     const cleanMemo = String(row.memo ?? '').replace(SKIP_LINE_RE, '')
     const updates: Record<string, unknown> = {
       done: true,
@@ -845,8 +938,16 @@ async function handleNotificationAction(body: Record<string, unknown>) {
     if (cleanMemo !== (row.memo ?? '')) {
       updates.memo = cleanMemo || null
     }
-    const { error: updErr } = await db().from('schedules').update(updates).eq('id', row.id)
+    const { data: completedRows, error: updErr } = await db()
+      .from('schedules')
+      .update(updates)
+      .eq('id', row.id)
+      .eq('done', false)
+      .select('id')
     if (updErr) throw new ApiError(500, 'DB_ERROR', '일정 완료 처리에 실패했습니다.')
+    if (!Array.isArray(completedRows) || completedRows.length === 0) {
+      return jsonResponse({ ok: true, action: 'complete', id: row.id, date: row.date, skipped: true })
+    }
     await broadcastScheduleChange('update', {
       id: row.id,
       date: row.date,
@@ -862,15 +963,27 @@ async function handleNotificationAction(body: Record<string, unknown>) {
   if (!row.start_at) {
     throw new ApiError(400, 'NO_START_AT', '시작 시각이 없는 일정은 미룰 수 없습니다.')
   }
+  if (typeof verified.st === 'string' && verified.st && row.start_at !== verified.st) {
+    return jsonResponse({ ok: true, action: 'snooze10', id: row.id, skipped: true })
+  }
 
-  const nextStartMs = Date.parse(row.start_at) + 10 * 60_000
+  const startMs = Date.parse(row.start_at)
+  if (!Number.isFinite(startMs)) {
+    throw new ApiError(400, 'INVALID_START_AT', '유효한 시작 시각이 아닙니다.')
+  }
+  const nowMs = Date.now()
+  const baseMs = Math.max(nowMs, startMs)
+  const nextStartMs = baseMs + 10 * 60_000
   const nextStartIso = new Date(nextStartMs).toISOString()
   const nextDate = getKstDateString(nextStartMs)
-  const nextEndIso = row.end_at
-    ? new Date(Date.parse(row.end_at) + 10 * 60_000).toISOString()
-    : null
+  const endOfDayMs = Date.parse(`${nextDate}T00:00:00+09:00`) + 86_400_000
+  const origEndMs = row.end_at ? Date.parse(row.end_at) : NaN
+  const nextEndIso =
+    row.end_at && Number.isFinite(origEndMs)
+      ? new Date(Math.min(nextStartMs + Math.max(0, origEndMs - startMs), endOfDayMs)).toISOString()
+      : null
 
-  const { error: snoozeErr } = await db()
+  const { data: snoozedRows, error: snoozeErr } = await db()
     .from('schedules')
     .update({
       date: nextDate,
@@ -878,9 +991,39 @@ async function handleNotificationAction(body: Record<string, unknown>) {
       end_at: nextEndIso,
     })
     .eq('id', row.id)
+    .eq('start_at', row.start_at)
+    .eq('done', false)
+    .select('id')
 
   if (snoozeErr) {
     throw new ApiError(500, 'DB_ERROR', '일정 미루기에 실패했습니다.')
+  }
+  if (!Array.isArray(snoozedRows) || snoozedRows.length === 0) {
+    return jsonResponse({ ok: true, action: 'snooze10', id: row.id, skipped: true })
+  }
+
+  // 스누즈 직후 사전 알림 offset(5, 10, 15, 30, 60분 전)이 즉시 재발송되지 않도록 선기록
+  try {
+    const supRows = [5, 10, 15, 30, 60]
+      .filter((offsetMin) => nextStartMs - offsetMin * 60_000 <= nowMs + 30_000)
+      .map((offsetMin) => ({
+        user_id: verified.uid,
+        schedule_id: row.id,
+        scheduled_start_at: nextStartIso,
+        offset_min: offsetMin,
+        delivered_count: 0,
+        failed_count: 0,
+      }))
+    if (supRows.length > 0) {
+      await db()
+        .from('planner_push_logs')
+        .upsert(supRows, {
+          onConflict: 'user_id,schedule_id,scheduled_start_at,offset_min',
+          ignoreDuplicates: true,
+        })
+    }
+  } catch {
+    // ignore suppression pre-insert error
   }
 
   await broadcastScheduleChange('update', {
@@ -902,7 +1045,7 @@ async function handleNotificationAction(body: Record<string, unknown>) {
 async function handleDispatch(req: Request) {
   requireCronSecret(req)
   const vapid = await getVapidConfig()
-  const actionSecret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  const actionSecret = getActionSigningSecret()
   const actionEndpoint = getPushDispatcherEndpoint()
 
   const { data: allSubs, error: subErr } = await db()
@@ -927,12 +1070,16 @@ async function handleDispatch(req: Request) {
   }
 
   const userIds = [...subsByUser.keys()]
-  const { data: allSettings } = await db()
+  const { data: allSettings, error: settingsErr } = await db()
     .from('planner_push_settings')
     .select(
       'user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important, morning_briefing_enabled, morning_briefing_time, morning_briefing_skip_offdays, evening_summary_enabled, evening_summary_time, pomodoro_push_enabled',
     )
     .in('user_id', userIds)
+
+  if (settingsErr) {
+    throw new ApiError(500, 'DB_ERROR', '푸시 설정 조회 실패')
+  }
 
   const settingsByUser = new Map<string, PushSettingsRow>()
   for (const row of Array.isArray(allSettings) ? allSettings : []) {
@@ -946,30 +1093,33 @@ async function handleDispatch(req: Request) {
   const nowKstHHMM = getKstHHMM(nowMs)
   const todayDow = getKstWeekday(todayKst)
 
-  const [{ data: scheduleRows, error: schedErr }, { data: holidayRow }, { data: pomoRows }] =
-    await Promise.all([
-      db()
-        .from('schedules')
-        .select('id, date, start_at, end_at, title, type, done, memo, important, notify_offsets')
-        .in('date', [yesterdayKst, todayKst, tomorrowKst])
-        .not('start_at', 'is', null)
-        .eq('done', false),
-      db()
-        .from('planner_holidays')
-        .select('date')
-        .eq('date', todayKst)
-        .maybeSingle(),
-      db()
-        .from('planner_push_pomodoro')
-        .select('user_id, mode, duration_min, target_schedule_id, target_title, ends_at, sent_at')
-        .in('user_id', userIds)
-        .is('sent_at', null)
-        .lte('ends_at', new Date(nowMs).toISOString())
-        .gte('ends_at', new Date(nowMs - 5 * 60_000).toISOString()),
-    ])
+  const [
+    { data: scheduleRows, error: schedErr },
+    { data: holidayRow, error: holidayErr },
+    { data: pomoRows, error: pomoErr },
+  ] = await Promise.all([
+    db()
+      .from('schedules')
+      .select('id, date, start_at, end_at, title, type, done, memo, important, notify_offsets')
+      .in('date', [yesterdayKst, todayKst, tomorrowKst])
+      .not('start_at', 'is', null)
+      .eq('done', false),
+    db()
+      .from('planner_holidays')
+      .select('date')
+      .eq('date', todayKst)
+      .maybeSingle(),
+    db()
+      .from('planner_push_pomodoro')
+      .select('user_id, mode, duration_min, target_schedule_id, target_title, ends_at, sent_at')
+      .in('user_id', userIds)
+      .is('sent_at', null)
+      .lte('ends_at', new Date(nowMs).toISOString())
+      .gte('ends_at', new Date(nowMs - 5 * 60_000).toISOString()),
+  ])
 
-  if (schedErr) {
-    throw new ApiError(500, 'DB_ERROR', '일정 조회 실패')
+  if (schedErr || holidayErr || pomoErr) {
+    throw new ApiError(500, 'DB_ERROR', '푸시 대상 데이터 조회 실패')
   }
 
   const isTodayHoliday = Boolean(holidayRow)
@@ -988,12 +1138,13 @@ async function handleDispatch(req: Request) {
 
   for (const [userId, userSubs] of subsByUser.entries()) {
     const settings = settingsByUser.get(userId) ?? normalizeSettings(userId, null)
-    if (!settings.enabled) continue
+    if (!settings.enabled || userSubs.length === 0) continue
 
     const quietNow = isQuietHours(nowKstHHMM, settings)
 
     // 1) 일정/할 일/알림 시작 푸시 (개별 notify_offsets 우선 적용)
     for (const ev of activeSchedules) {
+      if (userSubs.length === 0) break
       if (!ev.start_at) continue
       const hasCustomOffsets = Array.isArray(ev.notify_offsets)
       if (!hasCustomOffsets && !matchesScope(ev, settings.target_scope)) continue
@@ -1011,6 +1162,7 @@ async function handleDispatch(req: Request) {
           : settings.offsets_min
 
       for (const offsetMin of offsets) {
+        if (userSubs.length === 0) break
         const triggerMs = startMs - offsetMin * 60_000
         const lagMs = nowMs - triggerMs
         if (lagMs < -30_000 || lagMs > 120_000) continue
@@ -1047,6 +1199,7 @@ async function handleDispatch(req: Request) {
           actionEndpoint,
         )
         const result = await deliverToSubscriptions(userSubs, payload, vapid)
+        pruneExpiredSubs(userSubs, result.expiredIds)
         delivered += result.delivered
         failed += result.failed
         expiredRemoved += result.expiredRemoved
@@ -1063,12 +1216,16 @@ async function handleDispatch(req: Request) {
 
     // 2) 아침 브리핑 푸시
     if (
+      userSubs.length > 0 &&
       settings.morning_briefing_enabled &&
       (!settings.morning_briefing_skip_offdays || !isTodayOffday)
     ) {
       const morningTargetMs = kstTimeToMs(todayKst, settings.morning_briefing_time)
       const lagMs = nowMs - morningTargetMs
       if (lagMs >= 0 && lagMs <= 5 * 60_000) {
+        if (!morningPayloadCache) {
+          morningPayloadCache = await buildMorningBriefingPayload(todayKst)
+        }
         const { data: claimed, error: claimErr } = await db()
           .from('planner_push_digest_logs')
           .upsert(
@@ -1087,11 +1244,9 @@ async function handleDispatch(req: Request) {
           .select('id')
 
         if (!claimErr && Array.isArray(claimed) && claimed.length > 0) {
-          if (!morningPayloadCache) {
-            morningPayloadCache = await buildMorningBriefingPayload(todayKst)
-          }
           dispatched += 1
           const result = await deliverToSubscriptions(userSubs, morningPayloadCache, vapid)
+          pruneExpiredSubs(userSubs, result.expiredIds)
           delivered += result.delivered
           failed += result.failed
           expiredRemoved += result.expiredRemoved
@@ -1104,7 +1259,7 @@ async function handleDispatch(req: Request) {
     }
 
     // 3) 저녁 미완료 리마인더 (미완료 항목이 있을 때만 발송)
-    if (settings.evening_summary_enabled) {
+    if (userSubs.length > 0 && settings.evening_summary_enabled) {
       const eveningTargetMs = kstTimeToMs(todayKst, settings.evening_summary_time)
       const lagMs = nowMs - eveningTargetMs
       if (lagMs >= 0 && lagMs <= 5 * 60_000) {
@@ -1132,6 +1287,7 @@ async function handleDispatch(req: Request) {
           if (!claimErr && Array.isArray(claimed) && claimed.length > 0) {
             dispatched += 1
             const result = await deliverToSubscriptions(userSubs, eveningPayloadCache, vapid)
+            pruneExpiredSubs(userSubs, result.expiredIds)
             delivered += result.delivered
             failed += result.failed
             expiredRemoved += result.expiredRemoved
@@ -1187,12 +1343,18 @@ async function handleDispatch(req: Request) {
     }
 
     const pomoPayload: Record<string, unknown> = {
-      title: isBreak ? '☕ 휴식 타이머 종료' : `🍅 ${pomo.duration_min}분 집중 완료!`,
-      body: pomo.target_title
-        ? `집중 대상: ${pomo.target_title}`
-        : isBreak
-          ? '다시 집중을 시작할 준비가 되었습니다.'
-          : '잠시 휴식을 취하거나 완료를 체크하세요.',
+      title: truncateCodePoints(
+        isBreak ? '☕ 휴식 타이머 종료' : `🍅 ${pomo.duration_min}분 집중 완료!`,
+        100,
+      ),
+      body: truncateCodePoints(
+        pomo.target_title
+          ? `집중 대상: ${pomo.target_title}`
+          : isBreak
+            ? '다시 집중을 시작할 준비가 되었습니다.'
+            : '잠시 휴식을 취하거나 완료를 체크하세요.',
+        200,
+      ),
       tag: `muse-pomo-${Number.isFinite(endsMs) ? endsMs : Date.now()}`,
       url: pomo.target_schedule_id
         ? `./?date=${encodeURIComponent(todayKst)}&focus=${encodeURIComponent(pomo.target_schedule_id)}`
@@ -1205,6 +1367,7 @@ async function handleDispatch(req: Request) {
 
     dispatched += 1
     const result = await deliverToSubscriptions(userSubs, pomoPayload, vapid)
+    pruneExpiredSubs(userSubs, result.expiredIds)
     delivered += result.delivered
     failed += result.failed
     expiredRemoved += result.expiredRemoved
@@ -1222,20 +1385,33 @@ async function handleDispatch(req: Request) {
 
 async function handleApplyRoutines(req: Request) {
   requireCronSecret(req)
-  const targetDate = getKstDateString()
-  const { data, error } = await db().rpc('apply_routines_for_date', {
-    target_date: targetDate,
-    include_past: false,
-  })
+  const nowMs = Date.now()
+  const todayKst = getKstDateString(nowMs)
+  const tomorrowKst = getKstDateString(nowMs + 86_400_000)
+  const [todayRes, tomorrowRes] = await Promise.all([
+    db().rpc('apply_routines_for_date', {
+      target_date: todayKst,
+      include_past: true,
+    }),
+    db().rpc('apply_routines_for_date', {
+      target_date: tomorrowKst,
+      include_past: false,
+    }),
+  ])
 
-  if (error) {
-    throw new ApiError(500, 'DB_ERROR', `루틴 자동 반영 실패: ${error.message}`)
+  if (todayRes.error) {
+    throw new ApiError(500, 'DB_ERROR', `루틴 자동 반영 실패: ${todayRes.error.message}`)
+  }
+  if (tomorrowRes.error) {
+    throw new ApiError(500, 'DB_ERROR', `내일 루틴 자동 반영 실패: ${tomorrowRes.error.message}`)
   }
 
   return jsonResponse({
     ok: true,
-    date: targetDate,
-    inserted: Number(data ?? 0),
+    date: todayKst,
+    tomorrowDate: tomorrowKst,
+    inserted: Number(todayRes.data ?? 0),
+    insertedTomorrow: Number(tomorrowRes.data ?? 0),
   })
 }
 

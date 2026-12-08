@@ -27,23 +27,41 @@
   const SUPABASE_DEFAULT_URL = "https://vetwwxmujaiwwwpjurpr.supabase.co";
   const SUPABASE_DEFAULT_ANON_KEY =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZldHd3eG11amFpd3d3cGp1cnByIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMwOTQxNDEsImV4cCI6MjEwODY3MDE0MX0.XYxgyeN-vWZ5MDtJGG4hJaIdNH29L1eFQNnCivoXr6M";
-  const SCHEDULE_COLUMNS_LEGACY =
-    "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, created_at, updated_at";
   const SCHEDULE_COLUMNS =
     "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, notify_offsets, created_at, updated_at";
   let importantColumnSupported = true;
+  let notifyOffsetsColumnSupported = true;
+  let routineNotifyOffsetsSupported = true;
   const IMPORTANT_COLUMN_MIGRATION_ERR =
     "DB에 important 컬럼이 아직 없습니다. Supabase에서 backend/schedules_important.sql을 먼저 실행해 주세요.";
+  const NOTIFY_OFFSETS_MIGRATION_ERR =
+    "DB에 notify_offsets 컬럼이 아직 없습니다. Supabase에서 backend/push_notifications_v2.sql을 먼저 실행해 주세요.";
 
   function getActiveScheduleColumns() {
-    return importantColumnSupported ? SCHEDULE_COLUMNS : SCHEDULE_COLUMNS_LEGACY;
+    const cols = [
+      "id",
+      "date",
+      "start_at",
+      "end_at",
+      "title",
+      "type",
+      "done",
+      "done_at",
+      "source",
+      "memo",
+      "template_id"
+    ];
+    if (importantColumnSupported) cols.push("important");
+    if (notifyOffsetsColumnSupported) cols.push("notify_offsets");
+    cols.push("created_at", "updated_at");
+    return cols.join(", ");
   }
 
-  function isMissingImportantColumnError(error) {
+  function isMissingColumnError(error, colName) {
     if (!error) return false;
     const code = String(error.code || "");
     const text = `${error.message || ""} ${error.details || ""} ${error.hint || ""}`;
-    if (!/important/i.test(text)) return false;
+    if (!new RegExp(`\\b${colName}\\b`, "i").test(text)) return false;
     return (
       code === "42703" ||
       code === "PGRST204" ||
@@ -52,12 +70,26 @@
   }
 
   async function runScheduleQueryWithFallback(runFn) {
-    let res = await runFn(getActiveScheduleColumns(), importantColumnSupported);
-    if (res?.error && importantColumnSupported && isMissingImportantColumnError(res.error)) {
-      importantColumnSupported = false;
-      res = await runFn(SCHEDULE_COLUMNS_LEGACY, false);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await runFn(getActiveScheduleColumns(), {
+        useImportant: importantColumnSupported,
+        useNotifyOffsets: notifyOffsetsColumnSupported
+      });
+      if (!res?.error) return res;
+      if (importantColumnSupported && isMissingColumnError(res.error, "important")) {
+        importantColumnSupported = false;
+        continue;
+      }
+      if (notifyOffsetsColumnSupported && isMissingColumnError(res.error, "notify_offsets")) {
+        notifyOffsetsColumnSupported = false;
+        continue;
+      }
+      return res;
     }
-    return res;
+    return runFn(getActiveScheduleColumns(), {
+      useImportant: importantColumnSupported,
+      useNotifyOffsets: notifyOffsetsColumnSupported
+    });
   }
   const DDAY_COLUMNS = "id, title, target_date, icon, memo, created_at, updated_at";
   const DAILY_STATE_COLUMNS = "date, mit, habit_counts, pomodoro, memo, created_at, updated_at";
@@ -134,18 +166,28 @@
           err.code === 1014);
       if (isQuota) {
         try {
-          const cacheKeys = [];
+          const scheduleKeys = [];
+          const dailyStateKeys = [];
+          const miscCacheKeys = [];
           for (let i = 0; i < localStorage.length; i += 1) {
             const k = localStorage.key(i);
-            if (k && k.startsWith(SCHEDULE_CACHE_PREFIX)) cacheKeys.push(k);
+            if (!k || k === key) continue;
+            if (k.startsWith(SCHEDULE_CACHE_PREFIX)) scheduleKeys.push(k);
+            else if (k.startsWith(DAILY_STATE_CACHE_PREFIX)) dailyStateKeys.push(k);
+            else if (k === BACKLOG_CACHE_KEY || k === DDAYS_CACHE_KEY) miscCacheKeys.push(k);
           }
-          cacheKeys.sort();
-          const removeCount = Math.max(1, cacheKeys.length - 30);
-          for (let i = 0; i < Math.min(cacheKeys.length, removeCount); i += 1) {
-            localStorage.removeItem(cacheKeys[i]);
+          scheduleKeys.sort();
+          dailyStateKeys.sort();
+          const evictionQueue = [...scheduleKeys, ...dailyStateKeys, ...miscCacheKeys];
+          for (const evictKey of evictionQueue) {
+            localStorage.removeItem(evictKey);
+            try {
+              localStorage.setItem(key, value);
+              return true;
+            } catch {
+              // continue evicting until quota is freed
+            }
           }
-          localStorage.setItem(key, value);
-          return true;
         } catch {
           return false;
         }
@@ -208,9 +250,14 @@
   }
 
   function shiftDateStr(dateStr, deltaDays) {
-    const [y, m, d] = dateStr.split("-").map(Number);
+    const [y, m, d] = String(dateStr || "").split("-").map(Number);
+    if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return "";
     const utc = new Date(Date.UTC(y, m - 1, d + deltaDays));
-    return utc.toISOString().slice(0, 10);
+    if (Number.isNaN(utc.getTime())) return "";
+    const yy = String(utc.getUTCFullYear()).padStart(4, "0");
+    const mm = String(utc.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(utc.getUTCDate()).padStart(2, "0");
+    return `${yy}-${mm}-${dd}`;
   }
 
   function kstMinutesToIso(dateStr, totalMin) {
@@ -351,7 +398,7 @@
             .filter((d) => d && d.title && /^\d{4}-\d{2}-\d{2}$/.test(String(d.date || "")))
             .map((d) => ({
               id: String(d.id || uid("dday")),
-              icon: String(d.icon || "📌").slice(0, 4),
+              icon: Array.from(String(d.icon || "📌").trim()).slice(0, 8).join("") || "📌",
               title: String(d.title).trim(),
               date: String(d.date)
             }))
@@ -361,12 +408,26 @@
             .filter((h) => h && h.title)
             .map((h) => ({
               id: String(h.id || uid("hb")),
-              icon: String(h.icon || "💧").slice(0, 4),
+              icon: Array.from(String(h.icon || "💧").trim()).slice(0, 8).join("") || "💧",
               title: String(h.title).trim(),
               target: clampInt(h.target, 1, 99, 1)
             }))
         : structuredCloneSafe(DEFAULT_PREFS.habits),
-      presets: Array.isArray(parsed.presets) && parsed.presets.length ? parsed.presets : structuredCloneSafe(DEFAULT_PREFS.presets),
+      presets: Array.isArray(parsed.presets)
+        ? parsed.presets
+            .filter((p) => p && typeof p === "object" && String(p.title || "").trim())
+            .map((p) => {
+              const type = ["schedule", "task", "reminder"].includes(p.type) ? p.type : "schedule";
+              const icon = Array.from(String(p.icon || "⚡").trim()).slice(0, 8).join("") || "⚡";
+              return {
+                id: String(p.id || uid("pre")),
+                icon,
+                title: String(p.title).trim().slice(0, 60),
+                durationMin: type === "reminder" ? 0 : clampInt(p.durationMin, 0, 1440, 30),
+                type
+              };
+            })
+        : structuredCloneSafe(DEFAULT_PREFS.presets),
       _updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : 0
     };
   }
@@ -381,16 +442,20 @@
     }
   }
 
+  let cloudPrefsPushChain = Promise.resolve();
+  let cloudPrefsPushSeq = 0;
+
   async function pushPrefsToCloudNow(prefs) {
     if (cloudPrefsSyncTimer) {
       clearTimeout(cloudPrefsSyncTimer);
       cloudPrefsSyncTimer = null;
     }
     if (getSettings().mode !== "supabase") return;
-    try {
-      const normalized = normalizePrefs(prefs);
-      const sig = JSON.stringify({ ...normalized, _updatedAt: 0 });
-      if (sig === lastCloudPushedPrefsSig) return;
+    const normalized = normalizePrefs(prefs);
+    const sig = JSON.stringify({ ...normalized, _updatedAt: 0 });
+    const seq = ++cloudPrefsPushSeq;
+    const run = cloudPrefsPushChain.then(async () => {
+      if (seq < cloudPrefsPushSeq || sig === lastCloudPushedPrefsSig) return;
       const sb = await getSupabaseClient().catch(() => null);
       if (!sb) return;
       const { data: sessData } = await sb.auth.getSession();
@@ -403,9 +468,10 @@
       if (!error) {
         lastCloudPushedPrefsSig = sig;
       }
-    } catch {
-      // ignore cloud sync error
-    }
+    });
+    const safeRun = run.catch(() => {});
+    cloudPrefsPushChain = safeRun;
+    return safeRun;
   }
 
   function scheduleCloudPrefsPush(prefs) {
@@ -439,8 +505,11 @@
       const { data: sessData } = await sb.auth.getSession();
       if (!sessData?.session) return null;
 
-      const { data: userData } = await sb.auth.getUser().catch(() => ({ data: null }));
-      const cloudRaw = userData?.user?.user_metadata?.planner_prefs || sessData.session.user?.user_metadata?.planner_prefs;
+      const { data: userData, error: userError } = await sb.auth
+        .getUser()
+        .catch((err) => ({ data: null, error: err }));
+      if (userError || !userData?.user) return null;
+      const cloudRaw = userData.user.user_metadata?.planner_prefs;
       const local = getPrefs();
       const cloudUpdatedAt = Number(cloudRaw?._updatedAt) || 0;
       const localUpdatedAt = Number(local?._updatedAt) || 0;
@@ -953,7 +1022,7 @@
       }
 
       const empty = createEmptyWidgetsState();
-      setCachedDailyWidgetState(targetDate, empty);
+      clearCachedDailyWidgetState(targetDate);
       return empty;
     }
     return loadWidgetsState(targetDate);
@@ -998,11 +1067,12 @@
       });
 
     dailyStateWriteChains.set(targetDate, nextChain);
-    nextChain.finally(() => {
+    const cleanup = () => {
       if (dailyStateWriteChains.get(targetDate) === nextChain) {
         dailyStateWriteChains.delete(targetDate);
       }
-    });
+    };
+    nextChain.then(cleanup, cleanup);
     return nextChain;
   }
 
@@ -1117,7 +1187,14 @@
 
   function setCachedSchedules(dateStr, items) {
     if (!dateStr || !Array.isArray(items)) return;
-    safeSetItem(SCHEDULE_CACHE_PREFIX + dateStr, JSON.stringify(sortSchedules(items)));
+    const key = SCHEDULE_CACHE_PREFIX + dateStr;
+    if (!safeSetItem(key, JSON.stringify(sortSchedules(items)))) {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
 
   function clearCachedSchedules(dateStr) {
@@ -1139,7 +1216,13 @@
 
   function setCachedBacklog(items) {
     if (!Array.isArray(items)) return;
-    safeSetItem(BACKLOG_CACHE_KEY, JSON.stringify(sortSchedules(items)));
+    if (!safeSetItem(BACKLOG_CACHE_KEY, JSON.stringify(sortSchedules(items)))) {
+      try {
+        localStorage.removeItem(BACKLOG_CACHE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
 
   function invalidateScheduleCache(target = "all") {
@@ -1256,6 +1339,8 @@
     });
     if (error) throw new Error(error.message || "로그인에 실패했습니다.");
     importantColumnSupported = true;
+    notifyOffsetsColumnSupported = true;
+    routineNotifyOffsetsSupported = true;
     appliedRoutineDates.clear();
     lastCloudPushedPrefsSig = "";
     const cur = getSettings();
@@ -1350,9 +1435,12 @@
     const items = [];
     let cursor = fromStr;
     let guard = 0;
-    while (cursor <= toStr && guard < 400) {
+    while (cursor && cursor <= toStr && guard < 400) {
       items.push(...loadLocalSchedules(cursor));
-      cursor = shiftDateStr(cursor, 1);
+      if (cursor >= toStr) break;
+      const next = shiftDateStr(cursor, 1);
+      if (!next || next <= cursor) break;
+      cursor = next;
       guard += 1;
     }
     return items;
@@ -1426,6 +1514,10 @@
       if (!importantColumnSupported && payload?.important) {
         throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
       }
+      const wantsNotifyOffsets = !isBacklog && Array.isArray(payload?.notify_offsets);
+      if (!notifyOffsetsColumnSupported && wantsNotifyOffsets) {
+        throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+      }
       const insertRow = {
         date: targetDate,
         start_at: isBacklog ? null : payload.start_at ?? null,
@@ -1440,14 +1532,18 @@
       if (payload?.template_id !== undefined) {
         insertRow.template_id = payload.template_id ?? null;
       }
-      if (!isBacklog && payload?.notify_offsets !== undefined) {
-        insertRow.notify_offsets = normalizeNotifyOffsets(payload.notify_offsets);
-      }
-      const { data, error } = await runScheduleQueryWithFallback((cols, useImportant) => {
+      const { data, error } = await runScheduleQueryWithFallback((cols, { useImportant, useNotifyOffsets }) => {
         if (!useImportant && payload?.important) {
           throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
         }
-        const row = useImportant ? { ...insertRow, important: Boolean(payload?.important) } : insertRow;
+        if (!useNotifyOffsets && wantsNotifyOffsets) {
+          throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+        }
+        const row = { ...insertRow };
+        if (useImportant) row.important = Boolean(payload?.important);
+        if (useNotifyOffsets && !isBacklog && payload?.notify_offsets !== undefined) {
+          row.notify_offsets = normalizeNotifyOffsets(payload.notify_offsets);
+        }
         return sb.from("schedules").insert(row).select(cols).single();
       });
       if (error) throw new Error(error.message);
@@ -1458,8 +1554,8 @@
 
     const created = normalizeScheduleRecord(
       {
-        id: uid("loc"),
         ...payload,
+        id: uid("loc"),
         date: targetDate,
         start_at: isBacklog ? null : payload.start_at ?? null,
         end_at: isBacklog ? null : payload.end_at ?? null,
@@ -1525,17 +1621,31 @@
       }
       const wantsImportant = "important" in updates;
       const requestedImportant = Boolean(updates.important);
+      const wantsNotifyOffsets = "notify_offsets" in updates && Array.isArray(updates.notify_offsets);
       const hasOtherUpdates = Object.keys(updates).some((k) => k !== "important");
       if (!importantColumnSupported && wantsImportant && (requestedImportant || !hasOtherUpdates)) {
         throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
       }
-      const { data, error } = await runScheduleQueryWithFallback((cols, useImportant) => {
+      if (!notifyOffsetsColumnSupported && wantsNotifyOffsets && Object.keys(updates).length === 1) {
+        throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+      }
+      const { data, error } = await runScheduleQueryWithFallback((cols, { useImportant, useNotifyOffsets }) => {
         if (!useImportant && wantsImportant && (requestedImportant || !hasOtherUpdates)) {
           throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
         }
-        const payloadToSend = useImportant
-          ? updates
-          : Object.fromEntries(Object.entries(updates).filter(([k]) => k !== "important"));
+        if (!useNotifyOffsets && wantsNotifyOffsets) {
+          throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+        }
+        const payloadToSend = Object.fromEntries(
+          Object.entries(updates).filter(([k]) => {
+            if (k === "important" && !useImportant) return false;
+            if (k === "notify_offsets" && !useNotifyOffsets) return false;
+            return true;
+          })
+        );
+        if (Object.keys(payloadToSend).length === 0) {
+          return sb.from("schedules").select(cols).eq("id", id).single();
+        }
         return sb.from("schedules").update(payloadToSend).eq("id", id).select(cols).single();
       });
       if (error) throw new Error(error.message);
@@ -1701,8 +1811,23 @@
 
   /* -------------------- 반복 루틴 템플릿 CRUD & 날짜별 적용 -------------------- */
 
-  const ROUTINE_COLUMNS =
-    "id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, notify_offsets, created_at, updated_at";
+  const ROUTINE_COLUMNS_BASE =
+    "id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays";
+
+  function getActiveRoutineColumns() {
+    return routineNotifyOffsetsSupported
+      ? `${ROUTINE_COLUMNS_BASE}, notify_offsets, created_at, updated_at`
+      : `${ROUTINE_COLUMNS_BASE}, created_at, updated_at`;
+  }
+
+  async function runRoutineQueryWithFallback(runFn) {
+    let res = await runFn(getActiveRoutineColumns(), routineNotifyOffsetsSupported);
+    if (res?.error && routineNotifyOffsetsSupported && isMissingColumnError(res.error, "notify_offsets")) {
+      routineNotifyOffsetsSupported = false;
+      res = await runFn(getActiveRoutineColumns(), false);
+    }
+    return res;
+  }
 
   const holidayYearCache = new Map();
   let lunarFormatter = null;
@@ -1717,7 +1842,6 @@
         lunarFormatter = fmt;
         break;
       }
-      if (!lunarFormatter) lunarFormatter = fmt;
     } catch {
       // try next calendar locale
     }
@@ -1960,8 +2084,10 @@
       appliedSet.add(tpl.id);
       const startAt = startMin !== null ? kstMinutesToIso(dateStr, startMin) : null;
       const endAt =
-        startMin !== null && tpl.duration_min > 0
-          ? kstMinutesToIso(dateStr, startMin + tpl.duration_min)
+        startAt && tpl.duration_min > 0
+          ? startMin + tpl.duration_min > 1440
+            ? new Date(Date.parse(startAt) + tpl.duration_min * 60000).toISOString()
+            : kstMinutesToIso(dateStr, startMin + tpl.duration_min)
           : null;
 
       dayList.push(
@@ -2002,11 +2128,13 @@
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
-      const { data, error } = await sb
-        .from("routine_templates")
-        .select(ROUTINE_COLUMNS)
-        .order("start_time", { ascending: true, nullsFirst: false })
-        .order("created_at", { ascending: true });
+      const { data, error } = await runRoutineQueryWithFallback((cols) =>
+        sb
+          .from("routine_templates")
+          .select(cols)
+          .order("start_time", { ascending: true, nullsFirst: false })
+          .order("created_at", { ascending: true })
+      );
       if (error) throw new Error(error.message);
       return (Array.isArray(data) ? data : []).map(normalizeRoutineTemplate);
     }
@@ -2033,11 +2161,19 @@
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
-      const { data, error } = await sb
-        .from("routine_templates")
-        .insert(clean)
-        .select(ROUTINE_COLUMNS)
-        .single();
+      const wantsNotifyOffsets = Array.isArray(clean.notify_offsets);
+      if (!routineNotifyOffsetsSupported && wantsNotifyOffsets) {
+        throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+      }
+      const { data, error } = await runRoutineQueryWithFallback((cols, useNotifyOffsets) => {
+        if (!useNotifyOffsets && wantsNotifyOffsets) {
+          throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+        }
+        const row = useNotifyOffsets
+          ? clean
+          : Object.fromEntries(Object.entries(clean).filter(([k]) => k !== "notify_offsets"));
+        return sb.from("routine_templates").insert(row).select(cols).single();
+      });
       if (error) throw new Error(error.message);
       appliedRoutineDates.clear();
       return normalizeRoutineTemplate(data);
@@ -2056,32 +2192,50 @@
   }
 
   async function patchRoutineTemplate(id, patch) {
+    const src = patch && typeof patch === "object" ? patch : {};
     const updateBody = {};
-    if ("title" in patch) updateBody.title = String(patch.title || "").trim();
-    if ("type" in patch) updateBody.type = ["schedule", "task", "reminder"].includes(patch.type) ? patch.type : "schedule";
-    if ("start_time" in patch) {
+    if ("title" in src) updateBody.title = String(src.title || "").trim();
+    if ("type" in src) updateBody.type = ["schedule", "task", "reminder"].includes(src.type) ? src.type : "schedule";
+    if ("start_time" in src) {
       updateBody.start_time =
-        typeof patch.start_time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(patch.start_time.trim())
-          ? patch.start_time.trim()
+        typeof src.start_time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(src.start_time.trim())
+          ? src.start_time.trim()
           : null;
     }
-    if ("duration_min" in patch) updateBody.duration_min = clampInt(patch.duration_min, 0, 1440, 30);
-    if ("weekdays" in patch) updateBody.weekdays = normalizeWeekdays(patch.weekdays);
-    if ("memo" in patch) updateBody.memo = patch.memo ? String(patch.memo) : null;
-    if ("enabled" in patch) updateBody.enabled = Boolean(patch.enabled);
-    if ("skip_holidays" in patch) updateBody.skip_holidays = Boolean(patch.skip_holidays);
-    if ("notify_offsets" in patch) updateBody.notify_offsets = normalizeNotifyOffsets(patch.notify_offsets);
+    if ("duration_min" in src) updateBody.duration_min = clampInt(src.duration_min, 0, 1440, 30);
+    if ("weekdays" in src) updateBody.weekdays = normalizeWeekdays(src.weekdays);
+    if ("memo" in src) updateBody.memo = src.memo ? String(src.memo) : null;
+    if ("enabled" in src) updateBody.enabled = Boolean(src.enabled);
+    if ("skip_holidays" in src) updateBody.skip_holidays = Boolean(src.skip_holidays);
+    if ("notify_offsets" in src) updateBody.notify_offsets = normalizeNotifyOffsets(src.notify_offsets);
 
     const settings = getSettings();
     if (settings.mode === "supabase") {
       await requireSupabaseSession();
       const sb = await getSupabaseClient();
-      const { data, error } = await sb
-        .from("routine_templates")
-        .update(updateBody)
-        .eq("id", id)
-        .select(ROUTINE_COLUMNS)
-        .single();
+      if (Object.keys(updateBody).length === 0) {
+        const { data, error } = await runRoutineQueryWithFallback((cols) =>
+          sb.from("routine_templates").select(cols).eq("id", id).single()
+        );
+        if (error) throw new Error(error.message);
+        return normalizeRoutineTemplate(data);
+      }
+      const wantsNotifyOffsets = "notify_offsets" in updateBody && Array.isArray(updateBody.notify_offsets);
+      if (!routineNotifyOffsetsSupported && wantsNotifyOffsets && Object.keys(updateBody).length === 1) {
+        throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+      }
+      const { data, error } = await runRoutineQueryWithFallback((cols, useNotifyOffsets) => {
+        if (!useNotifyOffsets && wantsNotifyOffsets) {
+          throw new Error(NOTIFY_OFFSETS_MIGRATION_ERR);
+        }
+        const bodyToSend = useNotifyOffsets
+          ? updateBody
+          : Object.fromEntries(Object.entries(updateBody).filter(([k]) => k !== "notify_offsets"));
+        if (Object.keys(bodyToSend).length === 0) {
+          return sb.from("routine_templates").select(cols).eq("id", id).single();
+        }
+        return sb.from("routine_templates").update(bodyToSend).eq("id", id).select(cols).single();
+      });
       if (error) throw new Error(error.message);
       appliedRoutineDates.clear();
       return normalizeRoutineTemplate(data);
@@ -2493,27 +2647,48 @@
     return normalizePushSettings(data);
   }
 
+  let pushSettingsWriteChain = Promise.resolve();
+
+  function hasAllPushSettingsKeys(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    return Object.keys(DEFAULT_PUSH_SETTINGS).every((k) => k in obj);
+  }
+
   async function savePushSettings(patch) {
     if (getSettings().mode !== "supabase") {
       throw new Error("계정 로그인 후 푸시 규칙을 저장할 수 있습니다.");
     }
-    const session = await requireSupabaseSession();
-    const sb = await getSupabaseClient();
-    const current = await fetchPushSettings().catch(() => getDefaultPushSettings());
-    const merged = normalizePushSettings({ ...current, ...(patch || {}) });
-    const { data, error } = await sb
-      .from("planner_push_settings")
-      .upsert(
-        {
-          user_id: session.user.id,
-          ...merged
-        },
-        { onConflict: "user_id" }
-      )
-      .select(PUSH_SETTINGS_COLUMNS)
-      .single();
-    if (error) throw new Error(error.message);
-    return normalizePushSettings(data);
+    const prevChain = pushSettingsWriteChain;
+    const nextChain = prevChain.catch(() => {}).then(async () => {
+      const session = await requireSupabaseSession();
+      const sb = await getSupabaseClient();
+      const srcPatch = patch && typeof patch === "object" ? patch : {};
+      const current = hasAllPushSettingsKeys(srcPatch)
+        ? srcPatch
+        : await fetchPushSettings();
+      const merged = normalizePushSettings({ ...current, ...srcPatch });
+      const { data, error } = await sb
+        .from("planner_push_settings")
+        .upsert(
+          {
+            user_id: session.user.id,
+            ...merged
+          },
+          { onConflict: "user_id" }
+        )
+        .select(PUSH_SETTINGS_COLUMNS)
+        .single();
+      if (error) throw new Error(error.message);
+      return normalizePushSettings(data);
+    });
+    const cleanup = () => {
+      if (pushSettingsWriteChain === nextChain) {
+        pushSettingsWriteChain = Promise.resolve();
+      }
+    };
+    pushSettingsWriteChain = nextChain;
+    nextChain.then(cleanup, cleanup);
+    return nextChain;
   }
 
   async function fetchPushSubscriptions() {
@@ -2621,39 +2796,72 @@
     return data;
   }
 
+  let pomoPushChain = Promise.resolve();
+  let pomoPushSeq = 0;
+
   async function schedulePomodoroPush({
     mode = "focus",
     duration_min = 25,
     target_schedule_id = "",
     target_title = "",
     ends_at
-  }) {
+  } = {}) {
     if (getSettings().mode !== "supabase") return null;
-    const session = await getSupabaseSession().catch(() => null);
-    if (!session?.user?.id || !ends_at) return null;
-    const sb = await getSupabaseClient();
-    const { error } = await sb.from("planner_push_pomodoro").upsert(
-      {
-        user_id: session.user.id,
-        mode: mode === "break" ? "break" : "focus",
-        duration_min: clampInt(duration_min, 1, 180, 25),
-        target_schedule_id: target_schedule_id ? String(target_schedule_id).slice(0, 120) : null,
-        target_title: target_title ? String(target_title).trim().slice(0, 120) : null,
-        ends_at: new Date(ends_at).toISOString(),
-        sent_at: null
-      },
-      { onConflict: "user_id" }
-    );
-    if (error) return null;
-    return true;
+    if (!ends_at) return null;
+    const endDate = new Date(ends_at);
+    if (Number.isNaN(endDate.getTime())) return null;
+    const endsIso = endDate.toISOString();
+    const seq = ++pomoPushSeq;
+    const prevChain = pomoPushChain;
+    const nextChain = prevChain.catch(() => {}).then(async () => {
+      if (seq < pomoPushSeq) return null;
+      const session = await getSupabaseSession().catch(() => null);
+      if (!session?.user?.id || seq < pomoPushSeq) return null;
+      const sb = await getSupabaseClient();
+      const { error } = await sb.from("planner_push_pomodoro").upsert(
+        {
+          user_id: session.user.id,
+          mode: mode === "break" ? "break" : "focus",
+          duration_min: clampInt(duration_min, 1, 180, 25),
+          target_schedule_id: target_schedule_id ? String(target_schedule_id).slice(0, 120) : null,
+          target_title: target_title ? String(target_title).trim().slice(0, 120) : null,
+          ends_at: endsIso,
+          sent_at: null
+        },
+        { onConflict: "user_id" }
+      );
+      if (error) return null;
+      return true;
+    });
+    const cleanup = () => {
+      if (pomoPushChain === nextChain) {
+        pomoPushChain = Promise.resolve();
+      }
+    };
+    pomoPushChain = nextChain;
+    nextChain.then(cleanup, cleanup);
+    return nextChain;
   }
 
   async function cancelPomodoroPush() {
     if (getSettings().mode !== "supabase") return;
-    const session = await getSupabaseSession().catch(() => null);
-    if (!session?.user?.id) return;
-    const sb = await getSupabaseClient();
-    await sb.from("planner_push_pomodoro").delete().eq("user_id", session.user.id);
+    const seq = ++pomoPushSeq;
+    const prevChain = pomoPushChain;
+    const nextChain = prevChain.catch(() => {}).then(async () => {
+      if (seq < pomoPushSeq) return;
+      const session = await getSupabaseSession().catch(() => null);
+      if (!session?.user?.id || seq < pomoPushSeq) return;
+      const sb = await getSupabaseClient();
+      await sb.from("planner_push_pomodoro").delete().eq("user_id", session.user.id);
+    });
+    const cleanup = () => {
+      if (pomoPushChain === nextChain) {
+        pomoPushChain = Promise.resolve();
+      }
+    };
+    pomoPushChain = nextChain;
+    nextChain.then(cleanup, cleanup);
+    return nextChain;
   }
 
   global.PlannerAPI = {

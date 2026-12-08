@@ -369,12 +369,11 @@ function parseNotifyOffsetsField(
   }
   const clean: number[] = []
   for (const val of raw) {
-    const n = Number(val)
-    if (!Number.isInteger(n) || !ALLOWED_NOTIFY_OFFSETS.has(n)) {
-      fields.notify_offsets = 'notify_offsets에는 0, 5, 10, 15, 30, 60만 지정할 수 있습니다.'
+    if (typeof val !== 'number' || !Number.isInteger(val) || !ALLOWED_NOTIFY_OFFSETS.has(val)) {
+      fields.notify_offsets = 'notify_offsets에는 0, 5, 10, 15, 30, 60 정수만 지정할 수 있습니다.'
       return null
     }
-    if (!clean.includes(n)) clean.push(n)
+    if (!clean.includes(val)) clean.push(val)
   }
   return clean.sort((a, b) => a - b)
 }
@@ -391,10 +390,17 @@ function parseTimestamptzField(
   }
   const trimmed = value.trim()
   if (!trimmed) return null
-  const normalized =
-    /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)
-      ? `${trimmed.replace(' ', 'T')}+09:00`
-      : trimmed
+  const isoMatch = trimmed.match(
+    /^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$/,
+  )
+  if (!isoMatch || !isDateString(isoMatch[1])) {
+    fields[fieldName] =
+      `${fieldName}은(는) 올바른 ISO 8601 시각(timestamptz) 형식이어야 합니다.`
+    return null
+  }
+  const normalized = isoMatch[4]
+    ? trimmed.replace(' ', 'T')
+    : `${trimmed.replace(' ', 'T')}+09:00`
   const ms = Date.parse(normalized)
   if (Number.isNaN(ms)) {
     fields[fieldName] =
@@ -479,8 +485,15 @@ async function listSchedules(req: Request) {
     if (!isDateString(to)) {
       fields.to = 'to는 YYYY-MM-DD 형식이어야 합니다.'
     }
-    if (!fields.from && !fields.to && from > to) {
-      fields.to = 'to는 from보다 빠를 수 없습니다.'
+    if (!fields.from && !fields.to) {
+      if (from > to) {
+        fields.to = 'to는 from보다 빠를 수 없습니다.'
+      } else {
+        const spanDays = Math.round((parseUtcDayMs(to) - parseUtcDayMs(from)) / 86400000) + 1
+        if (spanDays > 366) {
+          fields.to = '기간 조회는 최대 366일까지만 지원합니다.'
+        }
+      }
     }
     if (Object.keys(fields).length > 0) {
       throw new ApiError(
@@ -489,6 +502,22 @@ async function listSchedules(req: Request) {
         Object.values(fields)[0],
         fields,
       )
+    }
+
+    const today = todayKst()
+    if (to >= today) {
+      const fillFrom = from > today ? from : today
+      const fillSpanDays = Math.round((parseUtcDayMs(to) - parseUtcDayMs(fillFrom)) / 86400000) + 1
+      if (fillSpanDays >= 1 && fillSpanDays <= 31) {
+        const datesToFill: string[] = []
+        const startMs = parseUtcDayMs(fillFrom)
+        for (let i = 0; i < fillSpanDays; i += 1) {
+          datesToFill.push(new Date(startMs + i * 86400000).toISOString().slice(0, 10))
+        }
+        await Promise.allSettled(
+          datesToFill.map((d) => db().rpc('apply_routines_for_date', { target_date: d })),
+        )
+      }
     }
 
     let rangeQuery = db()
@@ -525,10 +554,12 @@ async function listSchedules(req: Request) {
     )
   }
 
-  try {
-    await db().rpc('apply_routines_for_date', { target_date: targetDate })
-  } catch {
-    // 루틴 자동 채우기 실패 시에도 기본 조회는 계속 진행
+  if (targetDate >= todayKst()) {
+    try {
+      await db().rpc('apply_routines_for_date', { target_date: targetDate })
+    } catch {
+      // 루틴 자동 채우기 실패 시에도 기본 조회는 계속 진행
+    }
   }
 
   let dayQuery = db()
@@ -617,9 +648,11 @@ async function createSchedule(req: Request, forceBacklog = false) {
   }
 
   const notifyOffsetsVal =
-    'notify_offsets' in body
-      ? parseNotifyOffsetsField(body.notify_offsets, fields)
-      : null
+    dateVal === null
+      ? null
+      : 'notify_offsets' in body
+        ? parseNotifyOffsetsField(body.notify_offsets, fields)
+        : null
 
   let memoVal: string | null = null
   if (body.memo !== undefined && body.memo !== null) {
@@ -813,6 +846,9 @@ async function updateSchedule(req: Request, id: string) {
         fields.end_at = 'end_at은 start_at보다 빠를 수 없습니다.'
       }
     }
+    if (nextDate === null) {
+      updates.notify_offsets = null
+    }
   }
 
   if (Object.keys(fields).length > 0) {
@@ -985,9 +1021,15 @@ function parseWeekdaysField(raw: unknown, fields: Record<string, string>): numbe
     fields.weekdays = 'weekdays는 0(일)~6(토) 정수 배열이어야 합니다.'
     return [0, 1, 2, 3, 4, 5, 6]
   }
-  const clean = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6))].sort(
-    (a, b) => a - b,
-  )
+  const clean: number[] = []
+  for (const val of raw) {
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 6) {
+      fields.weekdays = 'weekdays에는 0(일)~6(토) 사이의 정수만 지정할 수 있습니다.'
+      return []
+    }
+    if (!clean.includes(val)) clean.push(val)
+  }
+  clean.sort((a, b) => a - b)
   if (!clean.length) {
     fields.weekdays = 'weekdays는 1개 이상의 요일(0~6)을 포함해야 합니다.'
   }
@@ -1029,11 +1071,10 @@ async function createRoutine(req: Request) {
 
   let durationMin = 30
   if (body.duration_min !== undefined) {
-    const n = Number(body.duration_min)
-    if (!Number.isInteger(n) || n < 0 || n > 1440) {
+    if (typeof body.duration_min !== 'number' || !Number.isInteger(body.duration_min) || body.duration_min < 0 || body.duration_min > 1440) {
       fields.duration_min = 'duration_min은 0~1440 사이의 정수여야 합니다.'
     } else {
-      durationMin = n
+      durationMin = body.duration_min
     }
   }
 
@@ -1046,6 +1087,24 @@ async function createRoutine(req: Request) {
       fields.skip_holidays = 'skip_holidays는 boolean 값이어야 합니다.'
     } else {
       skipHolidays = body.skip_holidays
+    }
+  }
+
+  let routineMemo: string | null = null
+  if (body.memo !== undefined && body.memo !== null) {
+    if (typeof body.memo !== 'string') {
+      fields.memo = 'memo는 문자열이거나 null이어야 합니다.'
+    } else if (body.memo.trim()) {
+      routineMemo = body.memo
+    }
+  }
+
+  let routineEnabled = true
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== 'boolean') {
+      fields.enabled = 'enabled는 boolean 값이어야 합니다.'
+    } else {
+      routineEnabled = body.enabled
     }
   }
 
@@ -1066,8 +1125,8 @@ async function createRoutine(req: Request) {
       start_time: startTime,
       duration_min: durationMin,
       weekdays,
-      memo: typeof body.memo === 'string' && body.memo.trim() ? body.memo : null,
-      enabled: body.enabled === undefined ? true : Boolean(body.enabled),
+      memo: routineMemo,
+      enabled: routineEnabled,
       skip_holidays: skipHolidays,
       notify_offsets: notifyOffsets,
     })
@@ -1127,21 +1186,28 @@ async function updateRoutine(req: Request, id: string) {
     }
   }
   if ('duration_min' in body) {
-    const n = Number(body.duration_min)
-    if (!Number.isInteger(n) || n < 0 || n > 1440) {
+    if (typeof body.duration_min !== 'number' || !Number.isInteger(body.duration_min) || body.duration_min < 0 || body.duration_min > 1440) {
       fields.duration_min = 'duration_min은 0~1440 사이의 정수여야 합니다.'
     } else {
-      updateBody.duration_min = n
+      updateBody.duration_min = body.duration_min
     }
   }
   if ('weekdays' in body) {
     updateBody.weekdays = parseWeekdaysField(body.weekdays, fields)
   }
   if ('memo' in body) {
-    updateBody.memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo : null
+    if (body.memo !== null && typeof body.memo !== 'string') {
+      fields.memo = 'memo는 문자열이거나 null이어야 합니다.'
+    } else {
+      updateBody.memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo : null
+    }
   }
   if ('enabled' in body) {
-    updateBody.enabled = Boolean(body.enabled)
+    if (typeof body.enabled !== 'boolean') {
+      fields.enabled = 'enabled는 boolean 값이어야 합니다.'
+    } else {
+      updateBody.enabled = body.enabled
+    }
   }
   if ('skip_holidays' in body) {
     if (typeof body.skip_holidays !== 'boolean') {
@@ -1249,7 +1315,7 @@ async function createDday(req: Request) {
 
   const icon =
     typeof body.icon === 'string' && body.icon.trim()
-      ? body.icon.trim().slice(0, 8)
+      ? Array.from(body.icon.trim()).slice(0, 8).join('')
       : '📌'
   const memo =
     typeof body.memo === 'string' && body.memo.trim()
@@ -1298,7 +1364,7 @@ async function updateDday(req: Request, id: string) {
   if ('icon' in body) {
     updateBody.icon =
       typeof body.icon === 'string' && body.icon.trim()
-        ? body.icon.trim().slice(0, 8)
+        ? Array.from(body.icon.trim()).slice(0, 8).join('')
         : '📌'
   }
   if ('memo' in body) {
@@ -1568,28 +1634,33 @@ async function upsertDailyState(req: Request, mode: 'PUT' | 'PATCH') {
     )
   }
 
-  let baseState = toApiDailyState(null, targetDate)
   if (mode === 'PATCH') {
-    const { data: existing, error: fetchError } = await db()
+    const partialPatch: Record<string, unknown> = {}
+    if (hasMit) partialPatch.mit = nextMit
+    if (hasHabits) partialPatch.habit_counts = nextHabits
+    if (hasPomodoro) partialPatch.pomodoro = nextPomodoro
+    if (hasMemo) partialPatch.memo = nextMemo
+
+    const { data: patched, error: patchError } = await db()
       .from('planner_daily_state')
-      .select(DAILY_STATE_SELECT)
+      .update(partialPatch)
       .eq('date', targetDate)
+      .select(DAILY_STATE_SELECT)
       .maybeSingle()
 
-    if (fetchError) throw dbError(fetchError, 'backend/daily_state.sql')
-    baseState = toApiDailyState((existing ?? null) as Record<string, unknown> | null, targetDate)
+    if (patchError) throw dbError(patchError, 'backend/daily_state.sql')
+    if (patched) {
+      await notifyDailyStateChange('update', targetDate)
+      return jsonResponse(toApiDailyState(patched as Record<string, unknown>, targetDate), 200)
+    }
   }
 
   const upsertPayload = {
     date: targetDate,
-    mit: hasMit ? nextMit : mode === 'PATCH' ? baseState.mit : emptyMitSlots(),
-    habit_counts: hasHabits ? nextHabits : mode === 'PATCH' ? baseState.habit_counts : {},
-    pomodoro: hasPomodoro
-      ? nextPomodoro
-      : mode === 'PATCH'
-        ? baseState.pomodoro
-        : { sessions: 0, totalMinutes: 0 },
-    memo: hasMemo ? nextMemo : mode === 'PATCH' ? baseState.memo : '',
+    mit: hasMit ? nextMit : emptyMitSlots(),
+    habit_counts: hasHabits ? nextHabits : {},
+    pomodoro: hasPomodoro ? nextPomodoro : { sessions: 0, totalMinutes: 0 },
+    memo: hasMemo ? nextMemo : '',
   }
 
   const { data, error } = await db()
