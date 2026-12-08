@@ -24,7 +24,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
-  <link rel="stylesheet" href="./css/style.css?v=20261203-04" />
+  <link rel="stylesheet" href="./css/style.css?v=20261208-01" />
 </head>
 <body>
   <!-- 로그인 화면 (가계부와 동일 Supabase Auth) -->
@@ -711,6 +711,7 @@
 
       <div id="settingsTabBar" class="settings-tab-bar" role="tablist" aria-label="플래너 설정 카테고리">
         <button type="button" class="settings-tab-btn is-active" role="tab" aria-selected="true" data-settings-tab="general">⚙️ 일반</button>
+        <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="notifications">🔔 알림</button>
         <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="routines">🔁 루틴</button>
         <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="presets">⚡ 프리셋</button>
         <button type="button" class="settings-tab-btn" role="tab" aria-selected="false" data-settings-tab="account">🔐 계정·정보</button>
@@ -815,10 +816,10 @@
           </div>
         </section>
 
-        <!-- 2. 화면 & 위젯 · 알림 -->
+        <!-- 2. 화면 & 위젯 -->
         <section class="settings-section" id="settingsDisplaySection">
           <div class="settings-section-head">
-            <h4>🎨 화면 &amp; 위젯 · 알림</h4>
+            <h4>🎨 화면 &amp; 위젯</h4>
           </div>
 
           <div class="settings-row">
@@ -853,14 +854,10 @@
 
           <div class="settings-row">
             <div class="settings-row-info">
-              <strong>브라우저 시작 알림</strong>
-              <span>오늘 미완료 일정의 시작 시각에 도달하면 알림 띄우기</span>
+              <strong>좌측 패널 목록 표시</strong>
+              <span>좌측 도크에 배치 목록 및 나중에 할 일(백로그) 섹션 표시</span>
             </div>
             <div class="settings-control">
-              <label class="settings-toggle">
-                <input id="browserNotifyCheck" type="checkbox" />
-                <span>정각 알림</span>
-              </label>
               <label class="settings-toggle">
                 <input id="showPlacedListCheck" type="checkbox" checked />
                 <span>배치 목록 표시</span>
@@ -914,6 +911,199 @@
               <label class="settings-widget-chip">
                 <input type="checkbox" data-widget="memo" checked />
                 <span>📝 퀵 스크래치패드</span>
+              </label>
+            </div>
+          </div>
+        </section>
+        </div>
+
+        <div class="settings-tab-panel hidden" role="tabpanel" data-settings-panel="notifications">
+        <!-- 알림 1. 기기별 백그라운드 푸시 -->
+        <section class="settings-section" id="settingsPushDeviceSection">
+          <div class="settings-section-head">
+            <h4>🔔 백그라운드 푸시 알림</h4>
+            <span id="pushStatusBadge" class="push-status-badge is-off">확인 중</span>
+          </div>
+
+          <div id="pushEnvBanner" class="push-env-banner hidden" role="status"></div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>이 기기에서 푸시 받기</strong>
+              <span>앱이 닫혀 있어도 PC·모바일 잠금 화면으로 일정 알림 수신</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="pushDeviceEnabledCheck" type="checkbox" />
+                <span>푸시 켜기</span>
+              </label>
+              <button type="button" id="pushTestBtn" class="btn-secondary btn-xs" disabled>테스트 푸시</button>
+            </div>
+          </div>
+
+          <div class="settings-row settings-row-col">
+            <div class="settings-row-info">
+              <strong>등록된 기기</strong>
+              <span>계정에 연결된 푸시 수신 기기 목록</span>
+            </div>
+            <div id="pushDeviceList" class="push-device-list"></div>
+          </div>
+        </section>
+
+        <!-- 알림 2. 서버 푸시 규칙 -->
+        <section class="settings-section" id="settingsPushRulesSection">
+          <div class="settings-section-head">
+            <h4>⏰ 푸시 알림 규칙 (계정 동기화)</h4>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>서버 푸시 전체 활성화</strong>
+              <span>끄면 모든 기기에서 일정 백그라운드 푸시 발송을 일시 중지합니다.</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="pushMasterEnabledCheck" type="checkbox" checked />
+                <span>사용</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>알림 대상</strong>
+              <span>백그라운드 푸시를 보낼 일정 범위</span>
+            </div>
+            <div class="settings-control">
+              <select id="pushTargetScopeSelect" aria-label="푸시 알림 대상">
+                <option value="all">시간 배치된 모든 일정</option>
+                <option value="important_and_reminder">중요(★) + 알림(🔔)만</option>
+                <option value="reminder_only">알림(🔔) 유형만</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row settings-row-col">
+            <div class="settings-row-info">
+              <strong>일정·할 일 알림 시점</strong>
+              <span>시작 시각 기준 푸시를 받을 시점 (복수 선택 가능)</span>
+            </div>
+            <div id="pushOffsetsChips" class="push-offset-chips">
+              <label class="settings-toggle"><input type="checkbox" value="0" checked /><span>정각</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="5" /><span>5분 전</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="10" checked /><span>10분 전</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="15" /><span>15분 전</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="30" /><span>30분 전</span></label>
+            </div>
+          </div>
+
+          <div class="settings-row settings-row-col">
+            <div class="settings-row-info">
+              <strong>알림(🔔) 유형 시점</strong>
+              <span>알림(🔔) 마커 전용 발송 시점</span>
+            </div>
+            <div id="pushReminderOffsetsChips" class="push-offset-chips">
+              <label class="settings-toggle"><input type="checkbox" value="0" checked /><span>정각</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="5" /><span>5분 전</span></label>
+              <label class="settings-toggle"><input type="checkbox" value="10" /><span>10분 전</span></label>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>방해 금지 시간 (KST)</strong>
+              <span>설정한 시간대에는 일반 일정 푸시를 보내지 않습니다.</span>
+            </div>
+            <div class="settings-control settings-time-range">
+              <label class="settings-toggle">
+                <input id="pushQuietEnabledCheck" type="checkbox" />
+                <span>사용</span>
+              </label>
+              <select id="pushQuietStartSelect" aria-label="방해 금지 시작 시각">
+                <option value="00:00">00:00</option>
+                <option value="01:00">01:00</option>
+                <option value="02:00">02:00</option>
+                <option value="03:00">03:00</option>
+                <option value="04:00">04:00</option>
+                <option value="05:00">05:00</option>
+                <option value="06:00">06:00</option>
+                <option value="07:00">07:00</option>
+                <option value="08:00">08:00</option>
+                <option value="09:00">09:00</option>
+                <option value="10:00">10:00</option>
+                <option value="11:00">11:00</option>
+                <option value="12:00">12:00</option>
+                <option value="13:00">13:00</option>
+                <option value="14:00">14:00</option>
+                <option value="15:00">15:00</option>
+                <option value="16:00">16:00</option>
+                <option value="17:00">17:00</option>
+                <option value="18:00">18:00</option>
+                <option value="19:00">19:00</option>
+                <option value="20:00">20:00</option>
+                <option value="21:00">21:00</option>
+                <option value="22:00">22:00</option>
+                <option value="23:00" selected>23:00</option>
+              </select>
+              <span class="settings-range-sep">~</span>
+              <select id="pushQuietEndSelect" aria-label="방해 금지 종료 시각">
+                <option value="00:00">00:00</option>
+                <option value="01:00">01:00</option>
+                <option value="02:00">02:00</option>
+                <option value="03:00">03:00</option>
+                <option value="04:00">04:00</option>
+                <option value="05:00">05:00</option>
+                <option value="06:00">06:00</option>
+                <option value="07:00" selected>07:00</option>
+                <option value="08:00">08:00</option>
+                <option value="09:00">09:00</option>
+                <option value="10:00">10:00</option>
+                <option value="11:00">11:00</option>
+                <option value="12:00">12:00</option>
+                <option value="13:00">13:00</option>
+                <option value="14:00">14:00</option>
+                <option value="15:00">15:00</option>
+                <option value="16:00">16:00</option>
+                <option value="17:00">17:00</option>
+                <option value="18:00">18:00</option>
+                <option value="19:00">19:00</option>
+                <option value="20:00">20:00</option>
+                <option value="21:00">21:00</option>
+                <option value="22:00">22:00</option>
+                <option value="23:00">23:00</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>방해 금지 예외</strong>
+              <span>방해 금지 시간에도 중요(★) 일정과 알림(🔔)은 즉시 전송</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="pushQuietBypassCheck" type="checkbox" checked />
+                <span>중요(★)·알림(🔔) 예외</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 알림 3. 포그라운드 브라우저 알림 -->
+        <section class="settings-section" id="settingsForegroundNotifySection">
+          <div class="settings-section-head">
+            <h4>💻 브라우저 화면 알림 (포그라운드)</h4>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>화면 열림 시 정각 · 집중 타이머 알림</strong>
+              <span>이 기기에 백그라운드 푸시가 켜져 있으면 일정 시작 알림은 중복 발송하지 않습니다.</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="browserNotifyCheck" type="checkbox" />
+                <span>사용</span>
               </label>
             </div>
           </div>
@@ -1088,7 +1278,7 @@
         <section class="settings-section" id="settingsVersionSection">
           <div class="settings-section-head">
             <h4>ℹ️ 앱 정보 &amp; 업데이트 내역</h4>
-            <span id="appVersionBadge" class="version-badge">v1.5.0</span>
+            <span id="appVersionBadge" class="version-badge">v1.6.0</span>
           </div>
 
           <details id="changelogDetails" class="version-changelog-details">
@@ -1101,7 +1291,7 @@
 
       <div class="modal-footer settings-modal-footer">
         <div class="settings-footer-meta">
-          <span id="settingsFooterVersion" class="settings-footer-version">v1.5.0</span>
+          <span id="settingsFooterVersion" class="settings-footer-version">v1.6.0</span>
           <span class="api-note">모든 설정은 변경 즉시 자동 저장됩니다.</span>
         </div>
         <div class="footer-right">
@@ -1178,8 +1368,8 @@
   <!-- 토스트 알림 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="./js/api.js?v=20261204-01"></script>
-  <script src="./js/app.js?v=20261204-01"></script>
+  <script src="./js/api.js?v=20261208-01"></script>
+  <script src="./js/app.js?v=20261208-01"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

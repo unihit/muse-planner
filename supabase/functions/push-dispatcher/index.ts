@@ -1,0 +1,714 @@
+// Muse Elastic Planner Web Push Dispatcher Edge Function
+// Handles:
+//   GET  /                    -> public VAPID config check
+//   POST { action: "config" } -> public VAPID config check
+//   POST { action: "test" }   -> user-authenticated test push to registered device(s)
+//   POST { action: "dispatch" }       -> pg_cron triggered schedule push dispatch
+//   POST { action: "apply-routines" } -> pg_cron daily routine materialization (00:05 KST)
+
+import { createClient } from 'npm:@supabase/supabase-js@2'
+import {
+  importVapidPrivateKey,
+  sendWebPush,
+  type VapidConfig,
+} from './webpush.ts'
+
+const CORS_HEADERS: Record<string, string> = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'authorization, content-type, apikey, x-client-info',
+  'access-control-max-age': '86400',
+}
+
+const SKIP_LINE_RE = /^\[건너뜀\](?: [^\r\n]*)?(?:\r?\n|$)/
+const ALLOWED_OFFSETS = new Set([0, 5, 10, 15, 30, 60])
+const HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/
+
+interface PushSubscriptionRow {
+  id: string
+  user_id: string
+  endpoint: string
+  p256dh: string
+  auth: string
+  device_label: string
+  enabled: boolean
+}
+
+interface PushSettingsRow {
+  user_id: string
+  enabled: boolean
+  target_scope: 'reminder_only' | 'important_and_reminder' | 'all'
+  offsets_min: number[]
+  reminder_offsets_min: number[]
+  quiet_enabled: boolean
+  quiet_start: string
+  quiet_end: string
+  quiet_bypass_important: boolean
+}
+
+interface ScheduleRow {
+  id: string
+  date: string
+  start_at: string
+  end_at: string | null
+  title: string
+  type: 'schedule' | 'task' | 'reminder'
+  done: boolean
+  memo: string | null
+  important?: boolean | null
+}
+
+const DEFAULT_PUSH_SETTINGS: Omit<PushSettingsRow, 'user_id'> = {
+  enabled: true,
+  target_scope: 'all',
+  offsets_min: [0, 10],
+  reminder_offsets_min: [0],
+  quiet_enabled: false,
+  quiet_start: '23:00',
+  quiet_end: '07:00',
+  quiet_bypass_important: true,
+}
+
+class ApiError extends Error {
+  status: number
+  code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+  }
+}
+
+// deno-lint-ignore no-explicit-any
+let cachedDbClient: any = null
+let cachedVapidConfig: VapidConfig | null = null
+let cachedVapidKeySig = ''
+
+function dbKey(): string {
+  const raw = Deno.env.get('SUPABASE_SECRET_KEYS')
+  if (raw) {
+    try {
+      const keys = JSON.parse(raw) as Record<string, unknown>
+      if (typeof keys.default === 'string' && keys.default) {
+        return keys.default
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return (
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ??
+    Deno.env.get('SERVICE_ROLE_KEY') ??
+    ''
+  )
+}
+
+function publicClientKey(): string {
+  const raw = Deno.env.get('SUPABASE_PUBLISHABLE_KEYS')
+  if (raw) {
+    try {
+      const keys = JSON.parse(raw) as Record<string, unknown>
+      if (typeof keys.default === 'string' && keys.default) {
+        return keys.default
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return (
+    Deno.env.get('SUPABASE_ANON_KEY') ??
+    Deno.env.get('ANON_KEY') ??
+    ''
+  )
+}
+
+// deno-lint-ignore no-explicit-any
+function db(): any {
+  const url = (Deno.env.get('SUPABASE_URL') ?? '').replace(/\/+$/, '')
+  const key = dbKey()
+  if (!url || !key) {
+    throw new ApiError(500, 'CONFIG_ERROR', 'Supabase 서버 환경변수가 설정되지 않았습니다.')
+  }
+  if (!cachedDbClient) {
+    // deno-lint-ignore no-explicit-any
+    const options: any = {
+      auth: { persistSession: false, autoRefreshToken: false },
+    }
+    if (key.startsWith('sb_publishable_') || key.startsWith('sb_secret_')) {
+      options.global = {
+        fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+          const headers = new Headers(init?.headers)
+          if (headers.get('authorization') === `Bearer ${key}`) {
+            headers.delete('authorization')
+          }
+          return fetch(input, { ...init, headers })
+        },
+      }
+    }
+    cachedDbClient = createClient(url, key, options)
+  }
+  return cachedDbClient
+}
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      'content-type': 'application/json; charset=utf-8',
+    },
+  })
+}
+
+function errorResponse(error: ApiError) {
+  return jsonResponse(
+    {
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    },
+    error.status,
+  )
+}
+
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+function extractBearerToken(req: Request): string {
+  const header = req.headers.get('authorization') ?? ''
+  const match = header.match(/^Bearer\s+(.+)$/i)
+  return match ? match[1].trim() : ''
+}
+
+function requireCronSecret(req: Request) {
+  const configured = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  if (!configured) {
+    throw new ApiError(500, 'CONFIG_ERROR', 'PUSH_CRON_SECRET가 설정되지 않았습니다.')
+  }
+  const token = extractBearerToken(req)
+  if (!token || !safeEqual(token, configured)) {
+    throw new ApiError(401, 'UNAUTHORIZED', '유효하지 않은 크론 인증 토큰입니다.')
+  }
+}
+
+async function requireAuthenticatedUser(req: Request): Promise<{ id: string; email?: string }> {
+  const token = extractBearerToken(req)
+  if (!token) {
+    throw new ApiError(401, 'UNAUTHORIZED', '로그인이 필요합니다.')
+  }
+
+  const url = (Deno.env.get('SUPABASE_URL') ?? '').replace(/\/+$/, '')
+  const apiKey = publicClientKey() || dbKey()
+  if (!url || !apiKey) {
+    throw new ApiError(500, 'CONFIG_ERROR', 'Supabase Auth 환경변수가 설정되지 않았습니다.')
+  }
+
+  const res = await fetch(`${url}/auth/v1/user`, {
+    headers: {
+      apikey: apiKey,
+      authorization: `Bearer ${token}`,
+    },
+    signal: AbortSignal.timeout(5000),
+  })
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new ApiError(401, 'UNAUTHORIZED', '인증 세션이 만료되었거나 유효하지 않습니다.')
+  }
+
+  const user = (await res.json().catch(() => null)) as { id?: string; email?: string } | null
+  if (!user?.id) {
+    throw new ApiError(401, 'UNAUTHORIZED', '사용자 정보를 확인할 수 없습니다.')
+  }
+  return { id: user.id, email: user.email }
+}
+
+function readPublicVapidKey(): string {
+  return (Deno.env.get('VAPID_PUBLIC_KEY') ?? '').trim()
+}
+
+async function getVapidConfig(): Promise<VapidConfig> {
+  const publicKey = readPublicVapidKey()
+  const privateKeyRaw = (Deno.env.get('VAPID_PRIVATE_KEY') ?? '').trim()
+  const subject = (Deno.env.get('VAPID_SUBJECT') ?? 'mailto:planner@muse-planner.local').trim()
+
+  if (!publicKey || !privateKeyRaw) {
+    throw new ApiError(
+      500,
+      'VAPID_NOT_CONFIGURED',
+      'VAPID_PUBLIC_KEY 또는 VAPID_PRIVATE_KEY Secret이 설정되지 않았습니다.',
+    )
+  }
+
+  const sig = `${subject}|${publicKey}|${privateKeyRaw.length}`
+  if (!cachedVapidConfig || cachedVapidKeySig !== sig) {
+    const privateKey = await importVapidPrivateKey(publicKey, privateKeyRaw)
+    cachedVapidConfig = { subject, publicKey, privateKey }
+    cachedVapidKeySig = sig
+  }
+  return cachedVapidConfig
+}
+
+function getKstDateString(ms = Date.now()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(ms))
+}
+
+function getKstHHMM(ms = Date.now()): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Seoul',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(ms))
+  const hour = parts.find((p) => p.type === 'hour')?.value ?? '00'
+  const minute = parts.find((p) => p.type === 'minute')?.value ?? '00'
+  return `${hour === '24' ? '00' : hour}:${minute}`
+}
+
+function normalizeSettings(userId: string, raw?: Partial<PushSettingsRow> | null): PushSettingsRow {
+  const cleanOffsets = (arr: unknown, fallback: number[]) => {
+    if (!Array.isArray(arr)) return fallback
+    const unique = [...new Set(arr.map((n) => Number(n)).filter((n) => ALLOWED_OFFSETS.has(n)))]
+    return unique.sort((a, b) => a - b)
+  }
+  const scope = raw?.target_scope
+  const validScope: PushSettingsRow['target_scope'] =
+    scope === 'reminder_only' || scope === 'important_and_reminder' || scope === 'all'
+      ? scope
+      : DEFAULT_PUSH_SETTINGS.target_scope
+
+  return {
+    user_id: userId,
+    enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_PUSH_SETTINGS.enabled,
+    target_scope: validScope,
+    offsets_min: cleanOffsets(raw?.offsets_min, DEFAULT_PUSH_SETTINGS.offsets_min),
+    reminder_offsets_min: cleanOffsets(
+      raw?.reminder_offsets_min,
+      DEFAULT_PUSH_SETTINGS.reminder_offsets_min,
+    ),
+    quiet_enabled:
+      typeof raw?.quiet_enabled === 'boolean'
+        ? raw.quiet_enabled
+        : DEFAULT_PUSH_SETTINGS.quiet_enabled,
+    quiet_start:
+      typeof raw?.quiet_start === 'string' && HHMM_RE.test(raw.quiet_start)
+        ? raw.quiet_start
+        : DEFAULT_PUSH_SETTINGS.quiet_start,
+    quiet_end:
+      typeof raw?.quiet_end === 'string' && HHMM_RE.test(raw.quiet_end)
+        ? raw.quiet_end
+        : DEFAULT_PUSH_SETTINGS.quiet_end,
+    quiet_bypass_important:
+      typeof raw?.quiet_bypass_important === 'boolean'
+        ? raw.quiet_bypass_important
+        : DEFAULT_PUSH_SETTINGS.quiet_bypass_important,
+  }
+}
+
+function isQuietHours(nowHHMM: string, settings: PushSettingsRow): boolean {
+  if (!settings.quiet_enabled) return false
+  const start = settings.quiet_start
+  const end = settings.quiet_end
+  if (start === end) return false
+  if (start < end) {
+    return nowHHMM >= start && nowHHMM < end
+  }
+  return nowHHMM >= start || nowHHMM < end
+}
+
+function matchesScope(ev: ScheduleRow, scope: PushSettingsRow['target_scope']): boolean {
+  if (scope === 'reminder_only') return ev.type === 'reminder'
+  if (scope === 'important_and_reminder') {
+    return ev.type === 'reminder' || Boolean(ev.important)
+  }
+  return true
+}
+
+function firstCleanMemoLine(memo: string | null | undefined): string {
+  const cleaned = String(memo || '').replace(SKIP_LINE_RE, '')
+  const line = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => Boolean(l))
+  if (!line) return ''
+  return line.length > 72 ? `${line.slice(0, 71)}…` : line
+}
+
+function buildScheduleNotificationPayload(ev: ScheduleRow, offsetMin: number) {
+  const startLabel = getKstHHMM(Date.parse(ev.start_at))
+  const endLabel =
+    ev.type !== 'reminder' && ev.end_at ? getKstHHMM(Date.parse(ev.end_at)) : ''
+  const timeLabel = endLabel ? `${startLabel} ~ ${endLabel}` : startLabel
+  const starPrefix = ev.important ? '★ ' : ''
+
+  let title: string
+  if (offsetMin > 0) {
+    title =
+      ev.type === 'reminder'
+        ? `🔔 ${offsetMin}분 후 알림: ${starPrefix}${ev.title}`
+        : `⏰ ${offsetMin}분 후 시작: ${starPrefix}${ev.title}`
+  } else {
+    title =
+      ev.type === 'reminder'
+        ? `🔔 알림: ${starPrefix}${ev.title}`
+        : `📅 시작: ${starPrefix}${ev.title}`
+  }
+
+  const memoPreview = firstCleanMemoLine(ev.memo)
+  const body = memoPreview ? `${timeLabel} · ${memoPreview}` : timeLabel
+  const startMs = Date.parse(ev.start_at)
+  const tag = `muse-sched-${ev.id}-${startMs}-${offsetMin}`
+  const url = `./?date=${encodeURIComponent(ev.date)}&focus=${encodeURIComponent(ev.id)}`
+
+  return {
+    title,
+    body,
+    tag,
+    url,
+    date: ev.date,
+    scheduleId: ev.id,
+    kind: 'schedule',
+  }
+}
+
+async function deliverToSubscriptions(
+  subs: PushSubscriptionRow[],
+  payload: Record<string, unknown>,
+  vapid: VapidConfig,
+) {
+  let delivered = 0
+  let failed = 0
+  let expiredRemoved = 0
+  const errors: string[] = []
+
+  await Promise.all(
+    subs.map(async (sub) => {
+      try {
+        const result = await sendWebPush(
+          {
+            endpoint: sub.endpoint,
+            p256dh: sub.p256dh,
+            auth: sub.auth,
+          },
+          payload,
+          vapid,
+          { ttl: 300, urgency: 'high' },
+        )
+
+        if (result.ok) {
+          delivered += 1
+          await db()
+            .from('planner_push_subscriptions')
+            .update({
+              last_success_at: new Date().toISOString(),
+              last_error: null,
+            })
+            .eq('id', sub.id)
+          return
+        }
+
+        failed += 1
+        if (result.expired) {
+          expiredRemoved += 1
+          await db().from('planner_push_subscriptions').delete().eq('id', sub.id)
+        } else {
+          await db()
+            .from('planner_push_subscriptions')
+            .update({ last_error: result.errorText })
+            .eq('id', sub.id)
+        }
+        errors.push(`${sub.device_label}: ${result.errorText}`)
+      } catch (err) {
+        failed += 1
+        const msg = err instanceof Error ? err.message : 'Send failed'
+        errors.push(`${sub.device_label}: ${msg}`)
+        await db()
+          .from('planner_push_subscriptions')
+          .update({ last_error: msg.slice(0, 300) })
+          .eq('id', sub.id)
+      }
+    }),
+  )
+
+  return { delivered, failed, expiredRemoved, errors }
+}
+
+async function handleTestPush(req: Request, body: Record<string, unknown>) {
+  const user = await requireAuthenticatedUser(req)
+  const vapid = await getVapidConfig()
+
+  const subscriptionId =
+    typeof body.subscriptionId === 'string' && body.subscriptionId.trim()
+      ? body.subscriptionId.trim()
+      : null
+
+  let query = db()
+    .from('planner_push_subscriptions')
+    .select('id, user_id, endpoint, p256dh, auth, device_label, enabled')
+    .eq('user_id', user.id)
+    .eq('enabled', true)
+
+  if (subscriptionId) {
+    query = query.eq('id', subscriptionId)
+  }
+
+  const { data: subs, error } = await query
+  if (error) {
+    throw new ApiError(500, 'DB_ERROR', '구독 기기 목록을 조회하지 못했습니다.')
+  }
+
+  const list = (Array.isArray(subs) ? subs : []) as PushSubscriptionRow[]
+  if (!list.length) {
+    throw new ApiError(404, 'NO_SUBSCRIPTIONS', '활성화된 푸시 구독 기기가 없습니다.')
+  }
+
+  const nowHHMM = getKstHHMM()
+  const res = await deliverToSubscriptions(
+    list,
+    {
+      title: '🔔 Muse Planner 푸시 연결 완료',
+      body: `백그라운드 푸시 테스트가 도착했습니다 (${nowHHMM} KST)`,
+      tag: `muse-push-test-${Date.now()}`,
+      url: `./?date=${encodeURIComponent(getKstDateString())}`,
+      date: getKstDateString(),
+      kind: 'test',
+    },
+    vapid,
+  )
+
+  return jsonResponse({
+    ok: res.delivered > 0,
+    ...res,
+  })
+}
+
+async function handleDispatch(req: Request) {
+  requireCronSecret(req)
+  const vapid = await getVapidConfig()
+
+  const { data: allSubs, error: subErr } = await db()
+    .from('planner_push_subscriptions')
+    .select('id, user_id, endpoint, p256dh, auth, device_label, enabled')
+    .eq('enabled', true)
+
+  if (subErr) {
+    throw new ApiError(500, 'DB_ERROR', '구독 목록 조회 실패')
+  }
+
+  const subs = (Array.isArray(allSubs) ? allSubs : []) as PushSubscriptionRow[]
+  if (!subs.length) {
+    return jsonResponse({ ok: true, dispatched: 0, delivered: 0, failed: 0 })
+  }
+
+  const subsByUser = new Map<string, PushSubscriptionRow[]>()
+  for (const sub of subs) {
+    const arr = subsByUser.get(sub.user_id) ?? []
+    arr.push(sub)
+    subsByUser.set(sub.user_id, arr)
+  }
+
+  const userIds = [...subsByUser.keys()]
+  const { data: allSettings } = await db()
+    .from('planner_push_settings')
+    .select(
+      'user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important',
+    )
+    .in('user_id', userIds)
+
+  const settingsByUser = new Map<string, PushSettingsRow>()
+  for (const row of Array.isArray(allSettings) ? allSettings : []) {
+    settingsByUser.set(row.user_id, normalizeSettings(row.user_id, row))
+  }
+
+  const nowMs = Date.now()
+  const yesterdayKst = getKstDateString(nowMs - 86_400_000)
+  const todayKst = getKstDateString(nowMs)
+  const tomorrowKst = getKstDateString(nowMs + 86_400_000)
+  const nowKstHHMM = getKstHHMM(nowMs)
+
+  const { data: scheduleRows, error: schedErr } = await db()
+    .from('schedules')
+    .select('id, date, start_at, end_at, title, type, done, memo, important')
+    .in('date', [yesterdayKst, todayKst, tomorrowKst])
+    .not('start_at', 'is', null)
+    .eq('done', false)
+
+  if (schedErr) {
+    throw new ApiError(500, 'DB_ERROR', '일정 조회 실패')
+  }
+
+  const activeSchedules = ((Array.isArray(scheduleRows) ? scheduleRows : []) as ScheduleRow[])
+    .filter((ev) => !SKIP_LINE_RE.test(String(ev.memo ?? '')))
+
+  let dispatched = 0
+  let delivered = 0
+  let failed = 0
+  let expiredRemoved = 0
+
+  for (const [userId, userSubs] of subsByUser.entries()) {
+    const settings = settingsByUser.get(userId) ?? normalizeSettings(userId, null)
+    if (!settings.enabled) continue
+
+    const quietNow = isQuietHours(nowKstHHMM, settings)
+
+    for (const ev of activeSchedules) {
+      if (!matchesScope(ev, settings.target_scope)) continue
+      if (quietNow && !(settings.quiet_bypass_important && (Boolean(ev.important) || ev.type === 'reminder'))) {
+        continue
+      }
+
+      const startMs = Date.parse(ev.start_at)
+      if (!Number.isFinite(startMs)) continue
+
+      const offsets =
+        ev.type === 'reminder' ? settings.reminder_offsets_min : settings.offsets_min
+
+      for (const offsetMin of offsets) {
+        const triggerMs = startMs - offsetMin * 60_000
+        const lagMs = nowMs - triggerMs
+        if (lagMs < -30_000 || lagMs > 120_000) continue
+
+        // Atomically claim this (user_id, schedule_id, scheduled_start_at, offset_min) slot
+        const { data: claimed, error: claimErr } = await db()
+          .from('planner_push_logs')
+          .upsert(
+            {
+              user_id: userId,
+              schedule_id: ev.id,
+              scheduled_start_at: ev.start_at,
+              offset_min: offsetMin,
+              delivered_count: 0,
+              failed_count: 0,
+            },
+            {
+              onConflict: 'user_id,schedule_id,scheduled_start_at,offset_min',
+              ignoreDuplicates: true,
+            },
+          )
+          .select('id')
+
+        if (claimErr || !Array.isArray(claimed) || claimed.length === 0) {
+          continue
+        }
+
+        const logId = claimed[0].id
+        dispatched += 1
+        const payload = buildScheduleNotificationPayload(ev, offsetMin)
+        const result = await deliverToSubscriptions(userSubs, payload, vapid)
+        delivered += result.delivered
+        failed += result.failed
+        expiredRemoved += result.expiredRemoved
+
+        await db()
+          .from('planner_push_logs')
+          .update({
+            delivered_count: result.delivered,
+            failed_count: result.failed,
+          })
+          .eq('id', logId)
+      }
+    }
+  }
+
+  return jsonResponse({
+    ok: true,
+    checkedSchedules: activeSchedules.length,
+    dispatched,
+    delivered,
+    failed,
+    expiredRemoved,
+  })
+}
+
+async function handleApplyRoutines(req: Request) {
+  requireCronSecret(req)
+  const targetDate = getKstDateString()
+  const { data, error } = await db().rpc('apply_routines_for_date', {
+    target_date: targetDate,
+    include_past: false,
+  })
+
+  if (error) {
+    throw new ApiError(500, 'DB_ERROR', `루틴 자동 반영 실패: ${error.message}`)
+  }
+
+  return jsonResponse({
+    ok: true,
+    date: targetDate,
+    inserted: Number(data ?? 0),
+  })
+}
+
+async function handle(req: Request): Promise<Response> {
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS })
+  }
+
+  if (req.method === 'GET') {
+    const publicKey = readPublicVapidKey()
+    const hasPrivate = Boolean((Deno.env.get('VAPID_PRIVATE_KEY') ?? '').trim())
+    return jsonResponse({
+      configured: Boolean(publicKey && hasPrivate),
+      vapidPublicKey: publicKey,
+    })
+  }
+
+  if (req.method !== 'POST') {
+    throw new ApiError(405, 'METHOD_NOT_ALLOWED', '지원하지 않는 HTTP 메서드입니다.')
+  }
+
+  let body: Record<string, unknown> = {}
+  const text = await req.text()
+  if (text.trim()) {
+    try {
+      const parsed = JSON.parse(text)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('not an object')
+      }
+      body = parsed as Record<string, unknown>
+    } catch {
+      throw new ApiError(400, 'INVALID_JSON', '올바른 JSON 본문이 필요합니다.')
+    }
+  }
+
+  const action = typeof body.action === 'string' ? body.action.trim() : ''
+  if (action === 'config') {
+    const publicKey = readPublicVapidKey()
+    const hasPrivate = Boolean((Deno.env.get('VAPID_PRIVATE_KEY') ?? '').trim())
+    return jsonResponse({
+      configured: Boolean(publicKey && hasPrivate),
+      vapidPublicKey: publicKey,
+    })
+  }
+  if (action === 'test') return await handleTestPush(req, body)
+  if (action === 'dispatch') return await handleDispatch(req)
+  if (action === 'apply-routines') return await handleApplyRoutines(req)
+
+  throw new ApiError(400, 'BAD_ACTION', '지원하지 않는 action입니다.')
+}
+
+Deno.serve(async (req: Request) => {
+  try {
+    return await handle(req)
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return errorResponse(error)
+    }
+    console.error(error)
+    return errorResponse(new ApiError(500, 'INTERNAL_ERROR', '서버 오류가 발생했습니다.'))
+  }
+})

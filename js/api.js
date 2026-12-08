@@ -2316,6 +2316,222 @@
     saveLocalDdays(loadLocalDdays().filter((d) => d.id !== id));
   }
 
+  /* -------------------- Web Push 백그라운드 알림 어댑터 -------------------- */
+
+  const PUSH_SETTINGS_COLUMNS =
+    "user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important, created_at, updated_at";
+  const PUSH_SUBSCRIPTION_COLUMNS =
+    "id, user_id, endpoint, device_label, enabled, last_success_at, last_error, created_at, updated_at";
+  const PUSH_ALLOWED_OFFSETS = [0, 5, 10, 15, 30, 60];
+  const PUSH_HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+  const DEFAULT_PUSH_SETTINGS = {
+    enabled: true,
+    target_scope: "all",
+    offsets_min: [0, 10],
+    reminder_offsets_min: [0],
+    quiet_enabled: false,
+    quiet_start: "23:00",
+    quiet_end: "07:00",
+    quiet_bypass_important: true
+  };
+  let cachedPushConfig = null;
+
+  function normalizePushOffsets(raw, fallback) {
+    if (!Array.isArray(raw)) return [...fallback];
+    const clean = [
+      ...new Set(
+        raw
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && PUSH_ALLOWED_OFFSETS.includes(n))
+      )
+    ];
+    return clean.sort((a, b) => a - b);
+  }
+
+  function normalizePushSettings(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const scope =
+      src.target_scope === "reminder_only" ||
+      src.target_scope === "important_and_reminder" ||
+      src.target_scope === "all"
+        ? src.target_scope
+        : DEFAULT_PUSH_SETTINGS.target_scope;
+
+    return {
+      enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_PUSH_SETTINGS.enabled,
+      target_scope: scope,
+      offsets_min: normalizePushOffsets(src.offsets_min, DEFAULT_PUSH_SETTINGS.offsets_min),
+      reminder_offsets_min: normalizePushOffsets(
+        src.reminder_offsets_min,
+        DEFAULT_PUSH_SETTINGS.reminder_offsets_min
+      ),
+      quiet_enabled:
+        typeof src.quiet_enabled === "boolean"
+          ? src.quiet_enabled
+          : DEFAULT_PUSH_SETTINGS.quiet_enabled,
+      quiet_start:
+        typeof src.quiet_start === "string" && PUSH_HHMM_RE.test(src.quiet_start)
+          ? src.quiet_start
+          : DEFAULT_PUSH_SETTINGS.quiet_start,
+      quiet_end:
+        typeof src.quiet_end === "string" && PUSH_HHMM_RE.test(src.quiet_end)
+          ? src.quiet_end
+          : DEFAULT_PUSH_SETTINGS.quiet_end,
+      quiet_bypass_important:
+        typeof src.quiet_bypass_important === "boolean"
+          ? src.quiet_bypass_important
+          : DEFAULT_PUSH_SETTINGS.quiet_bypass_important
+    };
+  }
+
+  function getDefaultPushSettings() {
+    return structuredCloneSafe(DEFAULT_PUSH_SETTINGS);
+  }
+
+  async function getPushConfig(forceRefresh = false) {
+    if (cachedPushConfig && cachedPushConfig.configured && !forceRefresh) {
+      return cachedPushConfig;
+    }
+    const res = await fetch(`${SUPABASE_DEFAULT_URL}/functions/v1/push-dispatcher`, {
+      method: "GET",
+      headers: {
+        apikey: SUPABASE_DEFAULT_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_DEFAULT_ANON_KEY}`
+      }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error?.message || "푸시 서버 설정을 불러오지 못했습니다.");
+    }
+    const cfg = {
+      configured: Boolean(data?.configured && data?.vapidPublicKey),
+      vapidPublicKey: String(data?.vapidPublicKey || "")
+    };
+    if (cfg.configured) {
+      cachedPushConfig = cfg;
+    }
+    return cfg;
+  }
+
+  async function fetchPushSettings() {
+    if (getSettings().mode !== "supabase") {
+      return getDefaultPushSettings();
+    }
+    const session = await requireSupabaseSession();
+    const sb = await getSupabaseClient();
+    const { data, error } = await sb
+      .from("planner_push_settings")
+      .select(PUSH_SETTINGS_COLUMNS)
+      .eq("user_id", session.user.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return normalizePushSettings(data);
+  }
+
+  async function savePushSettings(patch) {
+    if (getSettings().mode !== "supabase") {
+      throw new Error("계정 로그인 후 푸시 규칙을 저장할 수 있습니다.");
+    }
+    const session = await requireSupabaseSession();
+    const sb = await getSupabaseClient();
+    const current = await fetchPushSettings().catch(() => getDefaultPushSettings());
+    const merged = normalizePushSettings({ ...current, ...(patch || {}) });
+    const { data, error } = await sb
+      .from("planner_push_settings")
+      .upsert(
+        {
+          user_id: session.user.id,
+          ...merged
+        },
+        { onConflict: "user_id" }
+      )
+      .select(PUSH_SETTINGS_COLUMNS)
+      .single();
+    if (error) throw new Error(error.message);
+    return normalizePushSettings(data);
+  }
+
+  async function fetchPushSubscriptions() {
+    if (getSettings().mode !== "supabase") return [];
+    const session = await requireSupabaseSession();
+    const sb = await getSupabaseClient();
+    const { data, error } = await sb
+      .from("planner_push_subscriptions")
+      .select(PUSH_SUBSCRIPTION_COLUMNS)
+      .eq("user_id", session.user.id)
+      .order("updated_at", { ascending: false });
+    if (error) throw new Error(error.message);
+    return Array.isArray(data) ? data : [];
+  }
+
+  async function upsertPushSubscription(sub) {
+    if (getSettings().mode !== "supabase") {
+      throw new Error("계정 로그인 후 푸시 알림을 등록할 수 있습니다.");
+    }
+    const session = await requireSupabaseSession();
+    const sb = await getSupabaseClient();
+    const payload = {
+      user_id: session.user.id,
+      endpoint: String(sub?.endpoint || "").trim(),
+      p256dh: String(sub?.p256dh || "").trim(),
+      auth: String(sub?.auth || "").trim(),
+      device_label: String(sub?.device_label || "웹 브라우저").trim().slice(0, 80) || "웹 브라우저",
+      user_agent: sub?.user_agent ? String(sub.user_agent).slice(0, 300) : null,
+      enabled: sub?.enabled !== false,
+      last_error: null
+    };
+    const { data, error } = await sb
+      .from("planner_push_subscriptions")
+      .upsert(payload, { onConflict: "endpoint" })
+      .select(PUSH_SUBSCRIPTION_COLUMNS)
+      .single();
+    if (error) throw new Error(error.message);
+    return data;
+  }
+
+  async function deletePushSubscription(target) {
+    if (getSettings().mode !== "supabase") return;
+    const session = await requireSupabaseSession();
+    const sb = await getSupabaseClient();
+    let query = sb
+      .from("planner_push_subscriptions")
+      .delete()
+      .eq("user_id", session.user.id);
+    if (target && typeof target === "object" && target.endpoint) {
+      query = query.eq("endpoint", String(target.endpoint));
+    } else {
+      const id = target && typeof target === "object" ? target.id : target;
+      if (!id) return;
+      query = query.eq("id", String(id));
+    }
+    const { error } = await query;
+    if (error) throw new Error(error.message);
+  }
+
+  async function sendTestPush(subscriptionId = "") {
+    if (getSettings().mode !== "supabase") {
+      throw new Error("계정 로그인 후 테스트 푸시를 보낼 수 있습니다.");
+    }
+    const session = await requireSupabaseSession();
+    const res = await fetch(`${SUPABASE_DEFAULT_URL}/functions/v1/push-dispatcher`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPABASE_DEFAULT_ANON_KEY,
+        Authorization: `Bearer ${session.access_token}`
+      },
+      body: JSON.stringify({
+        action: "test",
+        ...(subscriptionId ? { subscriptionId: String(subscriptionId) } : {})
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error?.message || "테스트 푸시 발송에 실패했습니다.");
+    }
+    return data;
+  }
+
   global.PlannerAPI = {
     KST_TIMEZONE,
     SCHEDULE_COLUMNS,
@@ -2392,6 +2608,15 @@
     fetchDdays,
     createDday,
     patchDday,
-    deleteDday
+    deleteDday,
+    getDefaultPushSettings,
+    normalizePushSettings,
+    getPushConfig,
+    fetchPushSettings,
+    savePushSettings,
+    fetchPushSubscriptions,
+    upsertPushSubscription,
+    deletePushSubscription,
+    sendTestPush
   };
 })(typeof window !== "undefined" ? window : globalThis);

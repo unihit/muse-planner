@@ -10,8 +10,17 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.5.0";
+  const APP_VERSION = "v1.6.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.6.0",
+      date: "2026-12-08",
+      items: [
+        "설정 모달에 '🔔 알림' 탭 및 Web Push 백그라운드 알림 기능 추가 (앱을 닫아도 PC·모바일·iOS PWA에서 일정 알림 수신)",
+        "기기별 푸시 구독 관리·테스트 푸시 발송·정각/사전 알림(5·10·15·30분 전)·알림 대상 필터·KST 방해 금지 시간 지원",
+        "푸시 알림 클릭 시 해당 날짜·일정으로 즉시 이동 및 매일 00:05 KST 반복 루틴 자동 생성 연동"
+      ]
+    },
     {
       version: "v1.5.0",
       date: "2026-12-04",
@@ -97,7 +106,9 @@
     return Boolean(item && isItemCheckable(item) && item.done);
   }
 
-  const requestedDate = new URLSearchParams(window.location.search).get("date");
+  const urlSearchParams = new URLSearchParams(window.location.search);
+  const requestedDate = urlSearchParams.get("date");
+  let pendingFocusScheduleId = String(urlSearchParams.get("focus") || "").trim();
   const validRequestedDate = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(requestedDate || "") &&
     Number(requestedDate.slice(0, 4)) >= 1900 &&
     new Date(`${requestedDate}T12:00:00Z`).toISOString().slice(0, 10) === requestedDate;
@@ -135,6 +146,13 @@
   let touchDraftSlot = null;
   let activeTypeFilter = "all";
   const notifiedEventKeys = new Set();
+  let pushConfig = { configured: false, vapidPublicKey: "" };
+  let pushSettings = PlannerAPI.getDefaultPushSettings();
+  let pushSubscriptions = [];
+  let currentPushEndpoint = "";
+  let isCurrentDevicePushSubscribed = false;
+  let isPushBusy = false;
+  let pushUiLoadToken = 0;
   let activeHtmlDragPayload = null;
   let activePointerDrag = false;
   let toastTimer = null;
@@ -396,6 +414,22 @@
     settingsModalBody: document.getElementById("settingsModalBody"),
     settingsTimelineSection: document.getElementById("settingsTimelineSection"),
     settingsDisplaySection: document.getElementById("settingsDisplaySection"),
+    settingsPushDeviceSection: document.getElementById("settingsPushDeviceSection"),
+    settingsPushRulesSection: document.getElementById("settingsPushRulesSection"),
+    settingsForegroundNotifySection: document.getElementById("settingsForegroundNotifySection"),
+    pushStatusBadge: document.getElementById("pushStatusBadge"),
+    pushEnvBanner: document.getElementById("pushEnvBanner"),
+    pushDeviceEnabledCheck: document.getElementById("pushDeviceEnabledCheck"),
+    pushTestBtn: document.getElementById("pushTestBtn"),
+    pushDeviceList: document.getElementById("pushDeviceList"),
+    pushMasterEnabledCheck: document.getElementById("pushMasterEnabledCheck"),
+    pushTargetScopeSelect: document.getElementById("pushTargetScopeSelect"),
+    pushOffsetsChips: document.getElementById("pushOffsetsChips"),
+    pushReminderOffsetsChips: document.getElementById("pushReminderOffsetsChips"),
+    pushQuietEnabledCheck: document.getElementById("pushQuietEnabledCheck"),
+    pushQuietStartSelect: document.getElementById("pushQuietStartSelect"),
+    pushQuietEndSelect: document.getElementById("pushQuietEndSelect"),
+    pushQuietBypassCheck: document.getElementById("pushQuietBypassCheck"),
     settingsRoutineSection: document.getElementById("settingsRoutineSection"),
     settingsPresetSection: document.getElementById("settingsPresetSection"),
     settingsAccountSection: document.getElementById("settingsAccountSection"),
@@ -6962,6 +6996,14 @@
   function checkBrowserNotifications() {
     if (!prefs.browserNotify || !isViewingToday()) return;
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    if (
+      isCurrentDevicePushSubscribed &&
+      PlannerAPI.getSettings().mode === "supabase" &&
+      supabaseSession &&
+      pushSettings?.enabled !== false
+    ) {
+      return;
+    }
 
     const nowMin = getNowKstMinutes();
     for (const ev of schedules) {
@@ -6973,11 +7015,455 @@
       if (notifiedEventKeys.has(key)) continue;
       notifiedEventKeys.add(key);
 
+      const startMs = ev.start_at ? Date.parse(ev.start_at) : NaN;
+      const pushAlignedTag = Number.isFinite(startMs)
+        ? `muse-sched-${ev.id}-${startMs}-0`
+        : key;
       const prefix = ev.type === "reminder" ? "🔔 알림" : "📅 시작";
       showSystemNotification(`${prefix}: ${ev.title}`, {
         body: formatEventTimeLabel(ev),
-        tag: key
+        tag: pushAlignedTag
       });
+    }
+  }
+
+  function urlBase64ToUint8Array(base64String) {
+    const clean = String(base64String || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+    const padding = "=".repeat((4 - (clean.length % 4)) % 4);
+    const raw = window.atob(clean + padding);
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      out[i] = raw.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function uint8ArrayToBase64Url(buf) {
+    if (!buf) return "";
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return window.btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function isIosDevice() {
+    const ua = navigator.userAgent || "";
+    return (
+      /iPhone|iPad|iPod/i.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+    );
+  }
+
+  function isStandalonePwa() {
+    return Boolean(
+      window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true
+    );
+  }
+
+  function detectDeviceLabel() {
+    const ua = navigator.userAgent || "";
+    let os = "웹";
+    if (/iPhone/i.test(ua)) os = "iPhone";
+    else if (/iPad/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+      os = "iPad";
+    } else if (/Android/i.test(ua)) os = "Android";
+    else if (/Windows/i.test(ua)) os = "Windows";
+    else if (/Mac OS X|Macintosh/i.test(ua)) os = "Mac";
+    else if (/Linux/i.test(ua)) os = "Linux";
+
+    let browser = "Browser";
+    if (/Edg\//i.test(ua)) browser = "Edge";
+    else if (/SamsungBrowser/i.test(ua)) browser = "삼성 인터넷";
+    else if (/CriOS/i.test(ua) || (/Chrome\//i.test(ua) && !/Edg\//i.test(ua))) browser = "Chrome";
+    else if (/FxiOS|Firefox\//i.test(ua)) browser = "Firefox";
+    else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+
+    return `${os} · ${browser}${isStandalonePwa() ? " (앱)" : ""}`;
+  }
+
+  function formatPushTimeHint(isoStr) {
+    if (!isoStr) return "발송 이력 없음";
+    const ms = Date.parse(isoStr);
+    if (!Number.isFinite(ms)) return "발송 이력 없음";
+    const d = new Date(ms);
+    const kst = new Intl.DateTimeFormat("ko-KR", {
+      timeZone: "Asia/Seoul",
+      month: "numeric",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).format(d);
+    return `최근 수신 ${kst}`;
+  }
+
+  async function getActiveServiceWorkerRegistration(waitUntilReady = false) {
+    if (!("serviceWorker" in navigator)) return null;
+    try {
+      const existing =
+        (await navigator.serviceWorker.getRegistration("./")) ||
+        (await navigator.serviceWorker.getRegistration());
+      if (existing || !waitUntilReady) {
+        if (existing?.active || !waitUntilReady) return existing || null;
+      }
+      return await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((resolve) => setTimeout(() => resolve(existing || null), 6000))
+      ]);
+    } catch {
+      return null;
+    }
+  }
+
+  function applyPushRulesToUI() {
+    const isLoggedIn = PlannerAPI.getSettings().mode === "supabase" && Boolean(supabaseSession);
+    const s = PlannerAPI.normalizePushSettings(pushSettings);
+    if (el.pushMasterEnabledCheck) {
+      el.pushMasterEnabledCheck.checked = s.enabled;
+      el.pushMasterEnabledCheck.disabled = !isLoggedIn;
+    }
+    if (el.pushTargetScopeSelect) {
+      el.pushTargetScopeSelect.value = s.target_scope;
+      el.pushTargetScopeSelect.disabled = !isLoggedIn;
+    }
+    el.pushOffsetsChips?.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      const val = Number(cb.value);
+      cb.checked = s.offsets_min.includes(val);
+      cb.disabled = !isLoggedIn;
+    });
+    el.pushReminderOffsetsChips?.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      const val = Number(cb.value);
+      cb.checked = s.reminder_offsets_min.includes(val);
+      cb.disabled = !isLoggedIn;
+    });
+    if (el.pushQuietEnabledCheck) {
+      el.pushQuietEnabledCheck.checked = s.quiet_enabled;
+      el.pushQuietEnabledCheck.disabled = !isLoggedIn;
+    }
+    if (el.pushQuietStartSelect) {
+      el.pushQuietStartSelect.value = s.quiet_start;
+      el.pushQuietStartSelect.disabled = !isLoggedIn || !s.quiet_enabled;
+    }
+    if (el.pushQuietEndSelect) {
+      el.pushQuietEndSelect.value = s.quiet_end;
+      el.pushQuietEndSelect.disabled = !isLoggedIn || !s.quiet_enabled;
+    }
+    if (el.pushQuietBypassCheck) {
+      el.pushQuietBypassCheck.checked = s.quiet_bypass_important;
+      el.pushQuietBypassCheck.disabled = !isLoggedIn || !s.quiet_enabled;
+    }
+    if (el.settingsPushRulesSection) {
+      el.settingsPushRulesSection.classList.toggle("is-disabled", !isLoggedIn);
+    }
+  }
+
+  function renderPushDeviceList() {
+    if (!el.pushDeviceList) return;
+    const isLoggedIn = PlannerAPI.getSettings().mode === "supabase" && Boolean(supabaseSession);
+    if (!isLoggedIn) {
+      el.pushDeviceList.innerHTML = `<div class="push-device-empty">계정에 로그인하면 등록된 기기 목록이 표시됩니다.</div>`;
+      return;
+    }
+    if (!pushSubscriptions.length) {
+      el.pushDeviceList.innerHTML = `<div class="push-device-empty">아직 등록된 푸시 기기가 없습니다. 위에서 '푸시 켜기'를 활성화해 보세요.</div>`;
+      return;
+    }
+
+    el.pushDeviceList.innerHTML = pushSubscriptions
+      .map((sub) => {
+        const isCurrent = Boolean(currentPushEndpoint && sub.endpoint === currentPushEndpoint);
+        const statusParts = [
+          sub.enabled ? "수신 활성" : "일시 중지",
+          formatPushTimeHint(sub.last_success_at)
+        ];
+        return `
+          <div class="push-device-item" data-sub-id="${escapeAttr(sub.id)}">
+            <div class="push-device-info">
+              <div class="push-device-title-row">
+                <span class="push-device-title">${escapeHtml(sub.device_label || "웹 브라우저")}</span>
+                ${isCurrent ? `<span class="push-device-current-badge">현재 기기</span>` : ""}
+              </div>
+              <span class="push-device-meta">${escapeHtml(statusParts.join(" · "))}</span>
+              ${sub.last_error ? `<span class="push-device-error">최근 오류: ${escapeHtml(sub.last_error)}</span>` : ""}
+            </div>
+            <button type="button" class="btn-danger btn-xs push-device-delete-btn" data-sub-id="${escapeAttr(sub.id)}">해제</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    el.pushDeviceList.querySelectorAll(".push-device-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const subId = btn.dataset.subId;
+        const target = pushSubscriptions.find((s) => s.id === subId);
+        if (!target) return;
+        btn.disabled = true;
+        try {
+          await PlannerAPI.deletePushSubscription({ id: subId });
+          if (currentPushEndpoint && target.endpoint === currentPushEndpoint) {
+            const reg = await getActiveServiceWorkerRegistration(false);
+            const browserSub = await reg?.pushManager?.getSubscription().catch(() => null);
+            if (browserSub && browserSub.endpoint === currentPushEndpoint) {
+              await browserSub.unsubscribe().catch(() => {});
+            }
+            currentPushEndpoint = "";
+            isCurrentDevicePushSubscribed = false;
+          }
+          showToast(`'${target.device_label}' 기기 푸시 등록을 해제했습니다.`);
+          await refreshPushUiState();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(`기기 해제 실패: ${err.message}`, "⚠️");
+        }
+      });
+    });
+  }
+
+  function renderPushStatusAndBanner() {
+    const isSupabaseMode = PlannerAPI.getSettings().mode === "supabase";
+    const isLoggedIn = isSupabaseMode && Boolean(supabaseSession);
+    const hasPushApi =
+      "serviceWorker" in navigator &&
+      "PushManager" in window &&
+      typeof Notification !== "undefined";
+    const iosNeedsInstall = isIosDevice() && !isStandalonePwa();
+    const perm = typeof Notification !== "undefined" ? Notification.permission : "unsupported";
+
+    let badgeText = "꺼짐";
+    let badgeClass = "is-off";
+    let bannerHtml = "";
+    let bannerKind = "is-info";
+
+    if (!isLoggedIn) {
+      badgeText = "로그인 필요";
+      badgeClass = "is-warn";
+      bannerKind = "is-info";
+      bannerHtml = `
+        <span class="push-env-banner-text">백그라운드 푸시는 <strong>가계부 계정 로그인 모드</strong>에서 동작합니다. (현재: ${isSupabaseMode ? "미로그인" : "로컬 모드"})</span>
+        <button type="button" id="pushOpenAccountBtn" class="btn-secondary btn-xs">계정 탭으로 이동</button>
+      `;
+    } else if (iosNeedsInstall) {
+      badgeText = "홈 화면 설치 필요";
+      badgeClass = "is-warn";
+      bannerKind = "is-warn";
+      bannerHtml = `
+        <span class="push-env-banner-text">iPhone · iPad는 Safari 하단 <strong>공유(□↑) → '홈 화면에 추가'</strong>로 설치한 앱에서 열어야 푸시 알림을 받을 수 있습니다.</span>
+      `;
+    } else if (!hasPushApi) {
+      badgeText = "미지원 브라우저";
+      badgeClass = "is-warn";
+      bannerKind = "is-warn";
+      bannerHtml = `<span class="push-env-banner-text">현재 브라우저는 백그라운드 Web Push API를 지원하지 않습니다. Chrome · Edge · Safari PWA에서 이용해 주세요.</span>`;
+    } else if (!pushConfig?.configured) {
+      badgeText = "서버 키 미설정";
+      badgeClass = "is-warn";
+      bannerKind = "is-warn";
+      bannerHtml = `<span class="push-env-banner-text">푸시 서버의 VAPID 키가 확인되지 않았습니다. Edge Function 배포 상태를 확인해 주세요.</span>`;
+    } else if (perm === "denied") {
+      badgeText = "권한 차단됨";
+      badgeClass = "is-warn";
+      bannerKind = "is-warn";
+      bannerHtml = `<span class="push-env-banner-text">이 사이트의 알림 권한이 차단되어 있습니다. 브라우저 사이트 설정에서 알림을 '허용'으로 바꾼 뒤 다시 켜 주세요.</span>`;
+    } else if (isCurrentDevicePushSubscribed && pushSettings?.enabled === false) {
+      badgeText = "규칙 일시중지";
+      badgeClass = "is-warn";
+      bannerKind = "is-info";
+      bannerHtml = `<span class="push-env-banner-text">이 기기는 등록되어 있지만 아래 '서버 푸시 전체 활성화'가 꺼져 있어 알림이 보류 중입니다.</span>`;
+    } else if (isCurrentDevicePushSubscribed) {
+      badgeText = "이 기기 활성";
+      badgeClass = "is-on";
+    }
+
+    if (el.pushStatusBadge) {
+      el.pushStatusBadge.textContent = badgeText;
+      el.pushStatusBadge.className = `push-status-badge ${badgeClass}`;
+    }
+
+    if (el.pushEnvBanner) {
+      if (bannerHtml) {
+        el.pushEnvBanner.innerHTML = bannerHtml;
+        el.pushEnvBanner.className = `push-env-banner ${bannerKind}`;
+        el.pushEnvBanner.classList.remove("hidden");
+        el.pushEnvBanner.querySelector("#pushOpenAccountBtn")?.addEventListener("click", () => {
+          setActiveSettingsTab("account");
+        });
+      } else {
+        el.pushEnvBanner.innerHTML = "";
+        el.pushEnvBanner.className = "push-env-banner hidden";
+      }
+    }
+
+    if (el.pushDeviceEnabledCheck) {
+      el.pushDeviceEnabledCheck.checked = Boolean(isLoggedIn && isCurrentDevicePushSubscribed);
+      el.pushDeviceEnabledCheck.disabled =
+        isPushBusy || !isLoggedIn || iosNeedsInstall || !hasPushApi || !pushConfig?.configured;
+    }
+
+    if (el.pushTestBtn) {
+      const hasAnyEnabledDevice = pushSubscriptions.some((s) => s.enabled);
+      el.pushTestBtn.disabled =
+        isPushBusy || !isLoggedIn || !pushConfig?.configured || !hasAnyEnabledDevice;
+    }
+  }
+
+  async function refreshPushUiState(options = {}) {
+    const token = ++pushUiLoadToken;
+    const isSupabaseMode = PlannerAPI.getSettings().mode === "supabase";
+    const isLoggedIn = isSupabaseMode && Boolean(supabaseSession);
+
+    const hasPushApi =
+      "serviceWorker" in navigator &&
+      "PushManager" in window &&
+      typeof Notification !== "undefined";
+
+    if (hasPushApi) {
+      const reg = await getActiveServiceWorkerRegistration(false);
+      const browserSub = await reg?.pushManager?.getSubscription().catch(() => null);
+      if (token !== pushUiLoadToken) return;
+      currentPushEndpoint = browserSub?.endpoint || "";
+    } else {
+      currentPushEndpoint = "";
+    }
+
+    if (!isLoggedIn) {
+      pushSubscriptions = [];
+      pushSettings = PlannerAPI.getDefaultPushSettings();
+      isCurrentDevicePushSubscribed = false;
+      renderPushStatusAndBanner();
+      renderPushDeviceList();
+      applyPushRulesToUI();
+      return;
+    }
+
+    const [cfgRes, settingsRes, subsRes] = await Promise.allSettled([
+      PlannerAPI.getPushConfig(Boolean(options.forceConfig)),
+      PlannerAPI.fetchPushSettings(),
+      PlannerAPI.fetchPushSubscriptions()
+    ]);
+
+    if (token !== pushUiLoadToken) return;
+
+    if (cfgRes.status === "fulfilled" && cfgRes.value) {
+      pushConfig = cfgRes.value;
+    }
+    if (settingsRes.status === "fulfilled" && settingsRes.value) {
+      pushSettings = settingsRes.value;
+    }
+    if (subsRes.status === "fulfilled" && Array.isArray(subsRes.value)) {
+      pushSubscriptions = subsRes.value;
+    }
+
+    const matchingSub = currentPushEndpoint
+      ? pushSubscriptions.find((s) => s.endpoint === currentPushEndpoint && s.enabled)
+      : null;
+    isCurrentDevicePushSubscribed = Boolean(matchingSub);
+
+    renderPushStatusAndBanner();
+    renderPushDeviceList();
+    applyPushRulesToUI();
+  }
+
+  async function toggleCurrentDevicePush(enable) {
+    if (isPushBusy) return;
+    isPushBusy = true;
+    renderPushStatusAndBanner();
+
+    try {
+      if (!enable) {
+        const reg = await getActiveServiceWorkerRegistration(false);
+        const browserSub = await reg?.pushManager?.getSubscription().catch(() => null);
+        const endpointToDelete = browserSub?.endpoint || currentPushEndpoint;
+        if (browserSub) {
+          await browserSub.unsubscribe().catch(() => {});
+        }
+        if (endpointToDelete) {
+          await PlannerAPI.deletePushSubscription({ endpoint: endpointToDelete });
+        }
+        currentPushEndpoint = "";
+        isCurrentDevicePushSubscribed = false;
+        showToast("이 기기의 백그라운드 푸시 알림을 껐습니다.");
+        await refreshPushUiState();
+        return;
+      }
+
+      if (PlannerAPI.getSettings().mode !== "supabase" || !supabaseSession) {
+        throw new Error("가계부 계정으로 로그인한 뒤 푸시 알림을 켤 수 있습니다.");
+      }
+      if (isIosDevice() && !isStandalonePwa()) {
+        throw new Error("iOS에서는 홈 화면에 추가한 앱에서 열어야 푸시를 켤 수 있습니다.");
+      }
+      if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
+        throw new Error("이 브라우저는 Web Push 알림을 지원하지 않습니다.");
+      }
+      if (Notification.permission === "denied") {
+        throw new Error("브라우저 알림 권한이 차단되어 있습니다. 사이트 설정에서 허용해 주세요.");
+      }
+      if (Notification.permission !== "granted") {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {
+          throw new Error("알림 권한이 허용되지 않았습니다.");
+        }
+      }
+
+      const cfg = await PlannerAPI.getPushConfig(true);
+      if (!cfg?.configured || !cfg.vapidPublicKey) {
+        throw new Error("푸시 서버 VAPID 공개 키가 설정되지 않았습니다.");
+      }
+
+      const reg = await getActiveServiceWorkerRegistration(true);
+      if (!reg || !reg.pushManager) {
+        throw new Error("서비스 워커가 아직 준비되지 않았습니다. HTTPS 환경인지 확인해 주세요.");
+      }
+
+      let sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        const existingKey = sub.options?.applicationServerKey
+          ? uint8ArrayToBase64Url(sub.options.applicationServerKey)
+          : "";
+        if (existingKey && existingKey !== cfg.vapidPublicKey) {
+          await sub.unsubscribe().catch(() => {});
+          sub = null;
+        }
+      }
+
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey)
+        });
+      }
+
+      const subJson = typeof sub.toJSON === "function" ? sub.toJSON() : {};
+      const endpoint = subJson.endpoint || sub.endpoint;
+      const p256dh =
+        subJson.keys?.p256dh ||
+        (typeof sub.getKey === "function" ? uint8ArrayToBase64Url(sub.getKey("p256dh")) : "");
+      const auth =
+        subJson.keys?.auth ||
+        (typeof sub.getKey === "function" ? uint8ArrayToBase64Url(sub.getKey("auth")) : "");
+
+      if (!endpoint || !p256dh || !auth) {
+        throw new Error("브라우저 푸시 구독 키를 가져오지 못했습니다.");
+      }
+
+      await PlannerAPI.upsertPushSubscription({
+        endpoint,
+        p256dh,
+        auth,
+        device_label: detectDeviceLabel(),
+        user_agent: navigator.userAgent || "",
+        enabled: true
+      });
+
+      currentPushEndpoint = endpoint;
+      isCurrentDevicePushSubscribed = true;
+      showToast("이 기기에서 백그라운드 푸시 알림을 켰습니다.", "🔔");
+      await refreshPushUiState();
+    } finally {
+      isPushBusy = false;
+      renderPushStatusAndBanner();
     }
   }
 
@@ -7172,7 +7658,7 @@
     }).join("");
   }
 
-  const SETTINGS_TABS = ["general", "routines", "presets", "account"];
+  const SETTINGS_TABS = ["general", "notifications", "routines", "presets", "account"];
 
   function setActiveSettingsTab(tabKey = "general", scrollTargetEl = null) {
     const activeTab = SETTINGS_TABS.includes(tabKey) ? tabKey : "general";
@@ -7185,7 +7671,9 @@
       panel.classList.toggle("hidden", panel.dataset.settingsPanel !== activeTab);
     });
 
-    if (activeTab === "routines") {
+    if (activeTab === "notifications") {
+      void refreshPushUiState();
+    } else if (activeTab === "routines") {
       loadAndRenderRoutines();
     } else if (activeTab === "presets") {
       renderPresetManager();
@@ -7209,7 +7697,13 @@
     if (typeof tabOrSection === "string" && SETTINGS_TABS.includes(tabOrSection)) {
       tabKey = tabOrSection;
     } else if (tabOrSection && typeof tabOrSection === "object" && "nodeType" in tabOrSection) {
-      if (tabOrSection === el.settingsRoutineSection) {
+      if (
+        tabOrSection === el.settingsPushDeviceSection ||
+        tabOrSection === el.settingsPushRulesSection ||
+        tabOrSection === el.settingsForegroundNotifySection
+      ) {
+        tabKey = "notifications";
+      } else if (tabOrSection === el.settingsRoutineSection) {
         tabKey = "routines";
       } else if (tabOrSection === el.settingsPresetSection) {
         tabKey = "presets";
@@ -7294,6 +7788,16 @@
           const next = findNextAvailableSlot(dur);
           openNewEventModal(next, Math.min(1440, next + dur));
         }
+      },
+      {
+        kind: "action",
+        id: "act-notifications",
+        icon: "🔔",
+        title: "푸시 알림 설정",
+        sub: "백그라운드 푸시 기기·사전 알림·방해 금지 설정",
+        badge: "알림",
+        keywords: "푸시 알림 백그라운드 push notification",
+        run: () => openApiSettingsModal("notifications")
       },
       {
         kind: "action",
@@ -7684,29 +8188,46 @@
       if (targetDate && targetDate !== currentDate) {
         await loadDay(targetDate, false);
       }
-      const live = findItemById(entry.item.id) || entry.item;
-      if (live.hasStartAt) {
-        jumpToSchedule(live);
-      } else {
-        if (prefs.untimedCollapsed) {
-          prefs.untimedCollapsed = false;
-          PlannerAPI.savePrefs(prefs);
-          applyPrefsToUI();
-        }
-        switchMobileTab("dock");
-        requestAnimationFrame(() => {
-          const escId =
-            typeof CSS !== "undefined" && CSS.escape
-              ? CSS.escape(live.id)
-              : String(live.id).replace(/["\\]/g, "\\$&");
-          const card = el.untimedList?.querySelector(`.dock-card[data-id="${escId}"]`);
-          if (card) {
-            card.scrollIntoView({ behavior: "smooth", block: "center" });
-            highlightElementBriefly(card);
-          }
-        });
-      }
+      focusScheduleById(entry.item.id, entry.item);
     }
+  }
+
+  function clearUrlFocusParam() {
+    try {
+      const url = new URL(window.location.href);
+      if (!url.searchParams.has("focus")) return;
+      url.searchParams.delete("focus");
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // ignore history errors
+    }
+  }
+
+  function focusScheduleById(scheduleId, fallbackItem = null) {
+    const live = findItemById(scheduleId) || fallbackItem;
+    if (!live) return false;
+    if (live.hasStartAt) {
+      jumpToSchedule(live);
+      return true;
+    }
+    if (prefs.untimedCollapsed) {
+      prefs.untimedCollapsed = false;
+      PlannerAPI.savePrefs(prefs);
+      applyPrefsToUI();
+    }
+    switchMobileTab("dock");
+    requestAnimationFrame(() => {
+      const escId =
+        typeof CSS !== "undefined" && CSS.escape
+          ? CSS.escape(live.id)
+          : String(live.id).replace(/["\\]/g, "\\$&");
+      const card = el.untimedList?.querySelector(`.dock-card[data-id="${escId}"]`);
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        highlightElementBriefly(card);
+      }
+    });
+    return true;
   }
 
   /* -------------------- 이벤트 바인딩 -------------------- */
@@ -8208,6 +8729,109 @@
         applyPrefsToUI();
         showToast("알림 권한이 허용되지 않았습니다.", "⚠️");
       }
+    });
+
+    async function persistPushSettingsPatch(patch, toastMsg = "") {
+      const prev = pushSettings;
+      pushSettings = PlannerAPI.normalizePushSettings({ ...pushSettings, ...patch });
+      applyPushRulesToUI();
+      renderPushStatusAndBanner();
+      try {
+        pushSettings = await PlannerAPI.savePushSettings(pushSettings);
+        applyPushRulesToUI();
+        renderPushStatusAndBanner();
+        if (toastMsg) showToast(toastMsg, "🔔");
+      } catch (err) {
+        pushSettings = prev;
+        applyPushRulesToUI();
+        renderPushStatusAndBanner();
+        showToast(`푸시 규칙 저장 실패: ${err.message}`, "⚠️");
+      }
+    }
+
+    el.pushDeviceEnabledCheck?.addEventListener("change", async (e) => {
+      const wantEnable = e.target.checked;
+      try {
+        await toggleCurrentDevicePush(wantEnable);
+      } catch (err) {
+        e.target.checked = isCurrentDevicePushSubscribed;
+        showToast(err.message || "푸시 설정을 변경하지 못했습니다.", "⚠️");
+      }
+    });
+
+    el.pushTestBtn?.addEventListener("click", async () => {
+      if (isPushBusy) return;
+      el.pushTestBtn.disabled = true;
+      const prevLabel = el.pushTestBtn.textContent;
+      el.pushTestBtn.textContent = "발송 중...";
+      try {
+        const res = await PlannerAPI.sendTestPush();
+        if (res?.delivered > 0) {
+          showToast(`테스트 푸시를 ${res.delivered}개 기기로 보냈습니다.`, "🔔");
+        } else {
+          showToast("테스트 푸시 전송에 실패했습니다. 기기 상태를 확인해 주세요.", "⚠️");
+        }
+        await refreshPushUiState();
+      } catch (err) {
+        showToast(`테스트 푸시 실패: ${err.message}`, "⚠️");
+      } finally {
+        el.pushTestBtn.textContent = prevLabel;
+        renderPushStatusAndBanner();
+      }
+    });
+
+    el.pushMasterEnabledCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { enabled: e.target.checked },
+        e.target.checked ? "서버 푸시 알림을 켰습니다." : "서버 푸시 알림을 일시 중지했습니다."
+      );
+    });
+
+    el.pushTargetScopeSelect?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch({ target_scope: e.target.value }, "푸시 알림 대상을 저장했습니다.");
+    });
+
+    el.pushOffsetsChips?.addEventListener("change", (e) => {
+      if (!(e.target instanceof HTMLInputElement)) return;
+      const offsets = [...el.pushOffsetsChips.querySelectorAll('input[type="checkbox"]:checked')]
+        .map((cb) => Number(cb.value))
+        .filter((n) => Number.isInteger(n))
+        .sort((a, b) => a - b);
+      if (offsets.length === 0) {
+        showToast("선택된 시점이 없어 일정·할 일 푸시가 울리지 않습니다.", "ℹ️");
+      }
+      void persistPushSettingsPatch({ offsets_min: offsets });
+    });
+
+    el.pushReminderOffsetsChips?.addEventListener("change", (e) => {
+      if (!(e.target instanceof HTMLInputElement)) return;
+      const offsets = [...el.pushReminderOffsetsChips.querySelectorAll('input[type="checkbox"]:checked')]
+        .map((cb) => Number(cb.value))
+        .filter((n) => Number.isInteger(n))
+        .sort((a, b) => a - b);
+      if (offsets.length === 0) {
+        showToast("선택된 시점이 없어 알림(🔔) 푸시가 울리지 않습니다.", "ℹ️");
+      }
+      void persistPushSettingsPatch({ reminder_offsets_min: offsets });
+    });
+
+    el.pushQuietEnabledCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { quiet_enabled: e.target.checked },
+        e.target.checked ? "방해 금지 시간을 켰습니다." : "방해 금지 시간을 껐습니다."
+      );
+    });
+
+    el.pushQuietStartSelect?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch({ quiet_start: e.target.value }, "방해 금지 시작 시각을 저장했습니다.");
+    });
+
+    el.pushQuietEndSelect?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch({ quiet_end: e.target.value }, "방해 금지 종료 시각을 저장했습니다.");
+    });
+
+    el.pushQuietBypassCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch({ quiet_bypass_important: e.target.checked });
     });
 
     el.settingsWidgetChecks?.querySelectorAll("input[data-widget]").forEach((cb) => {
@@ -8927,6 +9551,7 @@
         if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
           await setupRealtimeSync(true);
         }
+        void refreshPushUiState();
         showToast("가계부 계정으로 로그인되었습니다.", "✅");
       } catch (err) {
         showToast(`로그인 실패: ${err.message}`, "⚠️");
@@ -8958,6 +9583,9 @@
       selectedEventId = null;
       pendingRealtimeEvents = [];
       notifiedEventKeys.clear();
+      pushSubscriptions = [];
+      pushSettings = PlannerAPI.getDefaultPushSettings();
+      isCurrentDevicePushSubscribed = false;
       invalidateCarryOverSourceCache();
       invalidateCalendarMonthCache();
       invalidateSearchIndexCache();
@@ -8990,6 +9618,7 @@
         if (!realtimeConnecting && (!realtimeChannel || realtimeConfigKey !== expectedKey)) {
           await setupRealtimeSync(true);
         }
+        void refreshPushUiState();
         showToast("가계부 계정으로 로그인되었습니다.", "✅");
       } catch (err) {
         el.authGateError.textContent = err.message || "이메일 또는 비밀번호를 확인해 주세요.";
@@ -9157,9 +9786,13 @@
             syncCloudPrefs();
             loadDdaysQuietly();
             loadDailyWidgetsQuietly(currentDate);
+            void refreshPushUiState();
           }
         } else {
           disconnectRealtime();
+          pushSubscriptions = [];
+          pushSettings = PlannerAPI.getDefaultPushSettings();
+          isCurrentDevicePushSubscribed = false;
         }
       });
     } catch {
@@ -9188,11 +9821,31 @@
     } else if (supabaseSession) {
       await Promise.all([loadDay(currentDate), syncCloudPrefs(), loadDdaysQuietly()]);
       finalizeRestoredPomodoro();
+      void refreshPushUiState();
     } else {
       updateApiBadge();
     }
+    if (pendingFocusScheduleId) {
+      const targetId = pendingFocusScheduleId;
+      pendingFocusScheduleId = "";
+      focusScheduleById(targetId);
+      clearUrlFocusParam();
+    }
     setupRealtimeSync();
   })();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", async (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "muse:notification-click") return;
+      if (msg.date && /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(msg.date) && msg.date !== currentDate) {
+        await loadDay(msg.date, false);
+      }
+      if (msg.scheduleId) {
+        focusScheduleById(msg.scheduleId);
+      }
+    });
+  }
 
   window.addEventListener("online", () => {
     isNetworkOnline = true;

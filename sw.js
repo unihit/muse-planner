@@ -1,4 +1,4 @@
-const CACHE_NAME = "muse-planner-shell-v10";
+const CACHE_NAME = "muse-planner-shell-v11";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -56,18 +56,85 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+self.addEventListener("push", (event) => {
+  event.waitUntil(
+    (async () => {
+      let payload = {};
+      if (event.data) {
+        try {
+          payload = event.data.json();
+        } catch {
+          try {
+            const text = event.data.text();
+            payload = text ? { body: text } : {};
+          } catch {
+            payload = {};
+          }
+        }
+      }
+
+      const title =
+        typeof payload.title === "string" && payload.title.trim()
+          ? payload.title.trim()
+          : "🔔 Muse Planner";
+      const options = {
+        body:
+          typeof payload.body === "string"
+            ? payload.body
+            : "예정된 일정 알림이 도착했습니다.",
+        icon: "./icons/icon-192.png",
+        badge: "./icons/icon-192.png",
+        tag:
+          typeof payload.tag === "string" && payload.tag
+            ? payload.tag
+            : `muse-push-${Date.now()}`,
+        renotify: true,
+        data: {
+          url: typeof payload.url === "string" && payload.url ? payload.url : "./",
+          date: typeof payload.date === "string" ? payload.date : "",
+          scheduleId: typeof payload.scheduleId === "string" ? payload.scheduleId : "",
+          kind: typeof payload.kind === "string" ? payload.kind : "schedule"
+        }
+      };
+
+      await self.registration.showNotification(title, options);
+    })()
+  );
+});
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+  const data = event.notification?.data || {};
+  const scope = self.registration?.scope || `${self.location.origin}/`;
+  let targetUrl = scope;
+  try {
+    const resolved = new URL(typeof data.url === "string" && data.url ? data.url : "./", scope);
+    if (resolved.origin === self.location.origin) {
+      targetUrl = resolved.toString();
+    }
+  } catch {
+    targetUrl = scope;
+  }
+
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-      const scope = self.registration?.scope || "";
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
         if ((!scope || client.url.startsWith(scope)) && "focus" in client) {
-          return client.focus();
+          await client.focus();
+          if (typeof client.postMessage === "function") {
+            client.postMessage({
+              type: "muse:notification-click",
+              url: targetUrl,
+              date: typeof data.date === "string" ? data.date : "",
+              scheduleId: typeof data.scheduleId === "string" ? data.scheduleId : "",
+              kind: typeof data.kind === "string" ? data.kind : ""
+            });
+          }
+          return client;
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow("./");
+        return self.clients.openWindow(targetUrl);
       }
     })
   );
