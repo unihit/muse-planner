@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.7.0";
+  const APP_VERSION = "v1.7.1";
   const APP_CHANGELOG = [
+    {
+      version: "v1.7.1",
+      date: "2026-12-08",
+      items: [
+        "모바일 타임라인 상단 줌 슬라이더·필터·도구 버튼 영역을 균등 그리드로 정돈"
+      ]
+    },
     {
       version: "v1.7.0",
       date: "2026-12-08",
