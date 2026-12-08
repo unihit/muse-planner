@@ -10,8 +10,18 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.6.0";
+  const APP_VERSION = "v1.7.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.7.0",
+      date: "2026-12-08",
+      items: [
+        "개별 일정·반복 루틴별 푸시 알림 설정 추가 (전역 규칙 따름 / 이 항목만 알림 끄기 / 정각·5·10·15·30·60분 전 직접 지정)",
+        "아침 브리핑(오늘 일정·핵심 Top 3·D-Day 요약, 휴일 제외 지원) 및 저녁 미완료 리마인더 푸시 + 미리보기 발송 추가",
+        "푸시 알림 배너에서 앱을 열지 않고 바로 '✅ 완료' · '⏰ +10분' 미루기 실행 가능 (Android·데스크톱)",
+        "뽀모도로 집중·휴식 타이머 백그라운드 종료 푸시 알림 지원"
+      ]
+    },
     {
       version: "v1.6.0",
       date: "2026-12-08",
@@ -368,6 +378,9 @@
     snapHourGrid: document.getElementById("snapHourGrid"),
     editDone: document.getElementById("editDone"),
     editImportant: document.getElementById("editImportant"),
+    editNotifyField: document.getElementById("editNotifyField"),
+    editNotifyModeSelect: document.getElementById("editNotifyModeSelect"),
+    editNotifyOffsetsChips: document.getElementById("editNotifyOffsetsChips"),
     editMemo: document.getElementById("editMemo"),
     editMemoLinkPreview: document.getElementById("editMemoLinkPreview"),
     modalSkipStatusBanner: document.getElementById("modalSkipStatusBanner"),
@@ -416,6 +429,7 @@
     settingsDisplaySection: document.getElementById("settingsDisplaySection"),
     settingsPushDeviceSection: document.getElementById("settingsPushDeviceSection"),
     settingsPushRulesSection: document.getElementById("settingsPushRulesSection"),
+    settingsPushDigestSection: document.getElementById("settingsPushDigestSection"),
     settingsForegroundNotifySection: document.getElementById("settingsForegroundNotifySection"),
     pushStatusBadge: document.getElementById("pushStatusBadge"),
     pushEnvBanner: document.getElementById("pushEnvBanner"),
@@ -430,6 +444,14 @@
     pushQuietStartSelect: document.getElementById("pushQuietStartSelect"),
     pushQuietEndSelect: document.getElementById("pushQuietEndSelect"),
     pushQuietBypassCheck: document.getElementById("pushQuietBypassCheck"),
+    pushMorningEnabledCheck: document.getElementById("pushMorningEnabledCheck"),
+    pushMorningTimeSelect: document.getElementById("pushMorningTimeSelect"),
+    pushMorningSkipOffdaysCheck: document.getElementById("pushMorningSkipOffdaysCheck"),
+    pushMorningTestBtn: document.getElementById("pushMorningTestBtn"),
+    pushEveningEnabledCheck: document.getElementById("pushEveningEnabledCheck"),
+    pushEveningTimeSelect: document.getElementById("pushEveningTimeSelect"),
+    pushEveningTestBtn: document.getElementById("pushEveningTestBtn"),
+    pushPomodoroEnabledCheck: document.getElementById("pushPomodoroEnabledCheck"),
     settingsRoutineSection: document.getElementById("settingsRoutineSection"),
     settingsPresetSection: document.getElementById("settingsPresetSection"),
     settingsAccountSection: document.getElementById("settingsAccountSection"),
@@ -446,6 +468,7 @@
     routineUntimedCheck: document.getElementById("routineUntimedCheck"),
     routineDuration: document.getElementById("routineDuration"),
     routineSkipHolidaysCheck: document.getElementById("routineSkipHolidaysCheck"),
+    routineNotifySelect: document.getElementById("routineNotifySelect"),
     routineWeekdayBar: document.getElementById("routineWeekdayBar"),
     routineSubmitBtn: document.getElementById("routineSubmitBtn"),
     routineCancelEditBtn: document.getElementById("routineCancelEditBtn"),
@@ -3748,7 +3771,7 @@
           placedFiltered
             .map(
               (s) =>
-                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.important ? 1 : 0}:${mitRankMap.get(s.id) || 0}:${s.template_id ? 1 : 0}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
+                `${s.id}:${isEffectiveDone(s) ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${isItemCheckable(s) ? 1 : 0}:${s.important ? 1 : 0}:${mitRankMap.get(s.id) || 0}:${s.template_id ? 1 : 0}:${Array.isArray(s.notify_offsets) ? s.notify_offsets.join(",") : "d"}:${s.startMin}:${s.endMin ?? "n"}:${s.type}:${s.title}:${getItemLinkUrl(s) || ""}`
             )
             .join("|");
         if (el.placedList.dataset.renderKey !== placedKey) {
@@ -3781,10 +3804,12 @@
                   ? `${minToTimeStr(item.startMin)}~${minToTimeStr(item.endMin)}`
                   : minToTimeStr(item.startMin);
 
+              const notifyBadge = getNotifyBadgeHtml(item);
+
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
                   <span><span class="placed-time-badge">${escapeHtml(timeLabel)}</span> · ${TYPE_META[item.type]?.label || "일정"}${hMeta.mitBadge ? ` ${hMeta.mitBadge}` : ""}</span>
@@ -3898,10 +3923,12 @@
               card.dataset.type = item.type;
               card.draggable = true;
 
+              const notifyBadge = getNotifyBadgeHtml(item);
+
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
                   <span>${TYPE_META[item.type]?.label || "할 일"}</span>
@@ -3978,7 +4005,7 @@
       reminders
         .map(
           (s) =>
-            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.important ? 1 : 0}:${s.hasStartAt ? s.startMin : "n"}:${s.title}:${getItemLinkUrl(s) || ""}`
+            `${s.id}:${s.done ? 1 : 0}:${PlannerAPI.isScheduleSkipped(s) ? 1 : 0}:${s.important ? 1 : 0}:${Array.isArray(s.notify_offsets) ? s.notify_offsets.join(",") : "d"}:${s.hasStartAt ? s.startMin : "n"}:${s.title}:${getItemLinkUrl(s) || ""}`
         )
         .join("|");
     if (el.reminderHighlightList.dataset.renderKey !== remindersKey) {
@@ -4194,6 +4221,7 @@
         ev.source === "muse" ? `<span class="badge-src is-muse">Muse</span>` : "";
       const routineBadge =
         ev.template_id ? `<span class="badge-routine" title="반복 루틴에서 자동 생성됨">🔁</span>` : "";
+      const notifyBadge = getNotifyBadgeHtml(ev);
       const linkUrl = getItemLinkUrl(ev);
       const linkBadge = linkUrl ? `<span class="badge-link" title="메모에 링크 포함">🔗</span>` : "";
 
@@ -4206,6 +4234,7 @@
             ${isNow ? `<span class="badge-now">NOW</span>` : ""}
             ${hMeta.mitBadge}
             ${hMeta.importantBadge}
+            ${notifyBadge}
             ${routineBadge}
             ${linkBadge}
             ${reminderBadge}
@@ -4223,7 +4252,7 @@
           <div class="event-quick-info">
             <div class="event-quick-title-row">
               <span class="event-quick-title">${PlannerAPI.isScheduleSkipped(ev) ? "↷ 건너뜀 · " : ""}${escapeHtml(ev.title)}</span>
-              <div class="event-quick-badges">${hMeta.mitBadge}${hMeta.importantBadge}${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
+              <div class="event-quick-badges">${hMeta.mitBadge}${hMeta.importantBadge}${notifyBadge}${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
             </div>
             <div class="event-quick-time">${escapeHtml(timeText)}</div>
           </div>
@@ -4312,9 +4341,10 @@
     if (staggerCol > 0) {
       pill.style.setProperty("--stagger-col", String(staggerCol));
     }
+    const isMutedNotify = Array.isArray(ev.notify_offsets) && ev.notify_offsets.length === 0;
     pill.innerHTML = `
       ${ev.important ? `<span class="reminder-marker-star" title="중요 알림">★</span>` : ""}
-      <span class="reminder-marker-icon" aria-hidden="true">🔔</span>
+      <span class="reminder-marker-icon" aria-hidden="true">${isMutedNotify ? "🔕" : "🔔"}</span>
       <span class="reminder-marker-time">${minToTimeStr(ev.startMin)}</span>
       <span class="reminder-marker-title">${escapeHtml(ev.title)}</span>
     `;
@@ -5865,15 +5895,42 @@
     return count;
   }
 
+  function syncPomodoroPushSchedule() {
+    if (
+      PlannerAPI.getSettings().mode !== "supabase" ||
+      !supabaseSession ||
+      pushSettings?.enabled === false ||
+      pushSettings?.pomodoro_push_enabled === false
+    ) {
+      void PlannerAPI.cancelPomodoroPush().catch(() => {});
+      return;
+    }
+    if (pomoState.isRunning && pomoState.endAtMs && pomoState.endAtMs > Date.now()) {
+      void PlannerAPI.schedulePomodoroPush({
+        mode: pomoState.mode,
+        duration_min: Math.max(1, Math.round(pomoState.durationSec / 60)),
+        target_schedule_id: pomoState.targetScheduleId || "",
+        target_title: pomoState.targetScheduleTitle || "",
+        ends_at: pomoState.endAtMs
+      }).catch(() => {});
+    } else {
+      void PlannerAPI.cancelPomodoroPush().catch(() => {});
+    }
+  }
+
   async function handlePomodoroComplete(options = {}) {
     if (pomoState.timerId) {
       clearInterval(pomoState.timerId);
       pomoState.timerId = null;
     }
+    const endedAtMs = pomoState.endAtMs;
     pomoState.isRunning = false;
     pomoState.endAtMs = null;
     pomoState.remainingSec = 0;
     PlannerAPI.clearPomodoroRuntime();
+    if (!options.fromExpiredRestore) {
+      void PlannerAPI.cancelPomodoroPush().catch(() => {});
+    }
 
     const completedMin = Math.max(1, Math.round(pomoState.durationSec / 60));
     const wasBreak = pomoState.mode === "break";
@@ -5887,7 +5944,19 @@
 
     playPomodoroChime();
 
-    if (prefs.browserNotify && typeof Notification !== "undefined" && Notification.permission === "granted") {
+    const serverPomoPushActive =
+      isCurrentDevicePushSubscribed &&
+      PlannerAPI.getSettings().mode === "supabase" &&
+      Boolean(supabaseSession) &&
+      pushSettings?.enabled !== false &&
+      pushSettings?.pomodoro_push_enabled !== false;
+
+    if (
+      prefs.browserNotify &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted" &&
+      !(options.fromExpiredRestore && serverPomoPushActive)
+    ) {
       showSystemNotification(
         wasBreak ? "☕ 휴식 타이머 종료" : `🍅 ${completedMin}분 집중 완료!`,
         {
@@ -5896,7 +5965,7 @@
             : wasBreak
               ? "다시 집중을 시작할 준비가 되었습니다."
               : "잠시 휴식을 취하거나 완료를 체크하세요.",
-          tag: `pomo_${Date.now()}`
+          tag: endedAtMs ? `muse-pomo-${endedAtMs}` : `pomo_${Date.now()}`
         }
       );
     }
@@ -5957,6 +6026,7 @@
     if (pomoState.timerId) clearInterval(pomoState.timerId);
     pomoState.timerId = setInterval(tickPomodoro, 500);
     persistPomodoroRuntime();
+    syncPomodoroPushSchedule();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -5973,6 +6043,7 @@
       pomoState.timerId = null;
     }
     persistPomodoroRuntime();
+    syncPomodoroPushSchedule();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -5989,6 +6060,7 @@
     pomoState.durationSec = sec;
     pomoState.remainingSec = sec;
     persistPomodoroRuntime();
+    syncPomodoroPushSchedule();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -6002,6 +6074,7 @@
       pomoState.endAtMs = Math.min(Date.now() + maxSec * 1000, pomoState.endAtMs + addSec * 1000);
     }
     persistPomodoroRuntime();
+    syncPomodoroPushSchedule();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -6015,6 +6088,7 @@
     pomoState.endAtMs = null;
     pomoState.remainingSec = pomoState.durationSec;
     PlannerAPI.clearPomodoroRuntime();
+    syncPomodoroPushSchedule();
     renderPomodoroWidget();
     renderNowState();
   }
@@ -6072,11 +6146,12 @@
     if (pendingExpiredPomoCompletion) {
       const info = pendingExpiredPomoCompletion;
       pendingExpiredPomoCompletion = null;
-      handlePomodoroComplete({ targetDate: info.completedDate });
+      handlePomodoroComplete({ targetDate: info.completedDate, fromExpiredRestore: true });
       return;
     }
     if (pomoState.isRunning) {
       tickPomodoro();
+      syncPomodoroPushSchedule();
       renderPomodoroWidget();
       renderNowState();
     } else {
@@ -6717,6 +6792,7 @@
     const endField = el.editEndField || el.editEnd?.closest(".field");
     if (endField) endField.classList.toggle("hidden", isReminder);
     el.editDurationBar?.classList.toggle("hidden", isReminder);
+    el.editNotifyField?.classList.toggle("hidden", !timed);
     const doneRow = el.editDone?.closest(".checkbox-row-inline");
     if (doneRow) doneRow.classList.toggle("hidden", !isItemCheckable(el.editType?.value || "schedule"));
 
@@ -6806,6 +6882,7 @@
     el.editEnd.value = minToTimeStr(Math.min(1439, endMin));
     el.editDone.checked = false;
     if (el.editImportant) el.editImportant.checked = false;
+    setEventModalNotifyUi(null);
     el.editMemo.value = "";
     updateEditMemoLinkPreview();
     el.modalSkipStatusBanner?.classList.add("hidden");
@@ -6844,6 +6921,7 @@
         : "";
     el.editDone.checked = ev.done;
     if (el.editImportant) el.editImportant.checked = Boolean(ev.important);
+    setEventModalNotifyUi(ev.notify_offsets ?? null);
     el.editMemo.value = ev.memo || "";
     updateEditMemoLinkPreview();
     const isSkipped = PlannerAPI.isScheduleSkipped(ev);
@@ -6993,6 +7071,52 @@
     }
   }
 
+  function getNotifyBadgeHtml(item) {
+    if (!item || !item.hasStartAt || !Array.isArray(item.notify_offsets)) return "";
+    if (item.notify_offsets.length === 0) {
+      return `<span class="badge-notify-mute" title="이 일정 푸시 알림 끔">🔕</span>`;
+    }
+    const label = item.notify_offsets
+      .map((m) => (m === 0 ? "정각" : m === 60 ? "1시간 전" : `${m}분 전`))
+      .join(", ");
+    return `<span class="badge-notify-custom" title="개별 푸시 알림: ${escapeAttr(label)}">🔔</span>`;
+  }
+
+  function setEventModalNotifyUi(notifyOffsets) {
+    if (!el.editNotifyModeSelect || !el.editNotifyOffsetsChips) return;
+    if (!Array.isArray(notifyOffsets)) {
+      el.editNotifyModeSelect.value = "default";
+      el.editNotifyOffsetsChips.classList.add("hidden");
+      return;
+    }
+    if (notifyOffsets.length === 0) {
+      el.editNotifyModeSelect.value = "mute";
+      el.editNotifyOffsetsChips.classList.add("hidden");
+      return;
+    }
+    el.editNotifyModeSelect.value = "custom";
+    el.editNotifyOffsetsChips.classList.remove("hidden");
+    el.editNotifyOffsetsChips.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+      cb.checked = notifyOffsets.includes(Number(cb.value));
+    });
+  }
+
+  function readEventModalNotifyOffsets() {
+    if (Boolean(el.editBacklogCheck?.checked) || !el.editTimedCheck?.checked) {
+      return null;
+    }
+    const mode = el.editNotifyModeSelect?.value || "default";
+    if (mode === "default") return null;
+    if (mode === "mute") return [];
+    const offsets = [
+      ...(el.editNotifyOffsetsChips?.querySelectorAll('input[type="checkbox"]:checked') || [])
+    ]
+      .map((cb) => Number(cb.value))
+      .filter((n) => Number.isInteger(n))
+      .sort((a, b) => a - b);
+    return offsets;
+  }
+
   function checkBrowserNotifications() {
     if (!prefs.browserNotify || !isViewingToday()) return;
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
@@ -7008,6 +7132,7 @@
     const nowMin = getNowKstMinutes();
     for (const ev of schedules) {
       if (!ev || isEffectiveDone(ev) || PlannerAPI.isScheduleSkipped(ev) || !ev.hasStartAt) continue;
+      if (Array.isArray(ev.notify_offsets) && ev.notify_offsets.length === 0) continue;
       const diff = nowMin - ev.startMin;
       if (diff < 0 || diff > 2) continue;
 
@@ -7157,6 +7282,34 @@
     if (el.settingsPushRulesSection) {
       el.settingsPushRulesSection.classList.toggle("is-disabled", !isLoggedIn);
     }
+
+    if (el.pushMorningEnabledCheck) {
+      el.pushMorningEnabledCheck.checked = s.morning_briefing_enabled;
+      el.pushMorningEnabledCheck.disabled = !isLoggedIn;
+    }
+    if (el.pushMorningTimeSelect) {
+      el.pushMorningTimeSelect.value = s.morning_briefing_time;
+      el.pushMorningTimeSelect.disabled = !isLoggedIn || !s.morning_briefing_enabled;
+    }
+    if (el.pushMorningSkipOffdaysCheck) {
+      el.pushMorningSkipOffdaysCheck.checked = s.morning_briefing_skip_offdays;
+      el.pushMorningSkipOffdaysCheck.disabled = !isLoggedIn || !s.morning_briefing_enabled;
+    }
+    if (el.pushEveningEnabledCheck) {
+      el.pushEveningEnabledCheck.checked = s.evening_summary_enabled;
+      el.pushEveningEnabledCheck.disabled = !isLoggedIn;
+    }
+    if (el.pushEveningTimeSelect) {
+      el.pushEveningTimeSelect.value = s.evening_summary_time;
+      el.pushEveningTimeSelect.disabled = !isLoggedIn || !s.evening_summary_enabled;
+    }
+    if (el.pushPomodoroEnabledCheck) {
+      el.pushPomodoroEnabledCheck.checked = s.pomodoro_push_enabled;
+      el.pushPomodoroEnabledCheck.disabled = !isLoggedIn;
+    }
+    if (el.settingsPushDigestSection) {
+      el.settingsPushDigestSection.classList.toggle("is-disabled", !isLoggedIn);
+    }
   }
 
   function renderPushDeviceList() {
@@ -7303,8 +7456,10 @@
 
     if (el.pushTestBtn) {
       const hasAnyEnabledDevice = pushSubscriptions.some((s) => s.enabled);
-      el.pushTestBtn.disabled =
-        isPushBusy || !isLoggedIn || !pushConfig?.configured || !hasAnyEnabledDevice;
+      const canTest = isLoggedIn && pushConfig?.configured && hasAnyEnabledDevice;
+      el.pushTestBtn.disabled = isPushBusy || !canTest;
+      if (el.pushMorningTestBtn) el.pushMorningTestBtn.disabled = isPushBusy || !canTest;
+      if (el.pushEveningTestBtn) el.pushEveningTestBtn.disabled = isPushBusy || !canTest;
     }
   }
 
@@ -7477,6 +7632,29 @@
     return sorted.map((d) => WEEKDAY_NAMES[d] || "").filter(Boolean).join("·");
   }
 
+  function routineNotifyOffsetsToSelectValue(offsets) {
+    if (!Array.isArray(offsets)) return "default";
+    if (offsets.length === 0) return "mute";
+    return [...offsets].sort((a, b) => a - b).join(",");
+  }
+
+  function selectValueToRoutineNotifyOffsets(val) {
+    if (!val || val === "default") return null;
+    if (val === "mute") return [];
+    return val
+      .split(",")
+      .map(Number)
+      .filter((n) => Number.isInteger(n))
+      .sort((a, b) => a - b);
+  }
+
+  function formatRoutineNotifyBadgeText(offsets) {
+    if (!Array.isArray(offsets)) return "";
+    if (offsets.length === 0) return "🔕 알림 끔";
+    const labels = offsets.map((m) => (m === 0 ? "정각" : m === 60 ? "1시간 전" : `${m}분 전`));
+    return `🔔 ${labels.join("+")}`;
+  }
+
   function resetRoutineForm() {
     if (el.routineEditId) el.routineEditId.value = "";
     if (el.routineTitle) el.routineTitle.value = "";
@@ -7491,6 +7669,7 @@
       el.routineDuration.value = "30";
     }
     if (el.routineSkipHolidaysCheck) el.routineSkipHolidaysCheck.checked = false;
+    if (el.routineNotifySelect) el.routineNotifySelect.value = "default";
     el.routineWeekdayBar
       ?.querySelectorAll('.routine-weekday-chips input[type="checkbox"]')
       .forEach((cb) => {
@@ -7527,6 +7706,16 @@
       el.routineDuration.value = durVal;
     }
     if (el.routineSkipHolidaysCheck) el.routineSkipHolidaysCheck.checked = Boolean(rt.skip_holidays);
+    if (el.routineNotifySelect) {
+      const notifyVal = routineNotifyOffsetsToSelectValue(rt.notify_offsets);
+      if (![...el.routineNotifySelect.options].some((opt) => opt.value === notifyVal)) {
+        const opt = document.createElement("option");
+        opt.value = notifyVal;
+        opt.textContent = formatRoutineNotifyBadgeText(rt.notify_offsets);
+        el.routineNotifySelect.appendChild(opt);
+      }
+      el.routineNotifySelect.value = notifyVal;
+    }
 
     const activeDays = Array.isArray(rt.weekdays) ? rt.weekdays.map(Number) : [0, 1, 2, 3, 4, 5, 6];
     el.routineWeekdayBar
@@ -7571,6 +7760,10 @@
         const holidayBadge = rt.skip_holidays
           ? `<span class="routine-holiday-badge">공휴일 제외</span>`
           : "";
+        const notifyText = formatRoutineNotifyBadgeText(rt.notify_offsets);
+        const notifyBadge = notifyText
+          ? `<span class="routine-notify-badge ${Array.isArray(rt.notify_offsets) && rt.notify_offsets.length === 0 ? "is-muted" : ""}">${escapeHtml(notifyText)}</span>`
+          : "";
 
         row.innerHTML = `
           <label class="routine-item-toggle" title="루틴 활성화/비활성화">
@@ -7581,6 +7774,7 @@
             <div class="routine-item-meta">
               <span class="routine-day-badge">${escapeHtml(dayStr)}</span>
               ${holidayBadge}
+              ${notifyBadge}
               <span>${escapeHtml(timeStr + durStr)} · ${escapeHtml(typeLabel)}</span>
             </div>
           </div>
@@ -7700,6 +7894,7 @@
       if (
         tabOrSection === el.settingsPushDeviceSection ||
         tabOrSection === el.settingsPushRulesSection ||
+        tabOrSection === el.settingsPushDigestSection ||
         tabOrSection === el.settingsForegroundNotifySection
       ) {
         tabKey = "notifications";
@@ -8425,6 +8620,7 @@
       const startTime = untimed ? null : el.routineTime?.value || null;
       const durationMin = untimed ? 0 : Number(el.routineDuration?.value ?? 30);
       const skipHolidays = Boolean(el.routineSkipHolidaysCheck?.checked);
+      const notifyOffsets = selectValueToRoutineNotifyOffsets(el.routineNotifySelect?.value || "default");
       const editId = el.routineEditId?.value?.trim() || "";
 
       try {
@@ -8435,7 +8631,8 @@
             start_time: startTime,
             duration_min: durationMin,
             weekdays,
-            skip_holidays: skipHolidays
+            skip_holidays: skipHolidays,
+            notify_offsets: notifyOffsets
           });
           resetRoutineForm();
           await loadAndRenderRoutines();
@@ -8449,6 +8646,7 @@
             duration_min: durationMin,
             weekdays,
             skip_holidays: skipHolidays,
+            notify_offsets: notifyOffsets,
             enabled: true
           });
           resetRoutineForm();
@@ -8834,6 +9032,86 @@
       void persistPushSettingsPatch({ quiet_bypass_important: e.target.checked });
     });
 
+    el.pushMorningEnabledCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { morning_briefing_enabled: e.target.checked },
+        e.target.checked ? "아침 브리핑 푸시를 켰습니다." : "아침 브리핑 푸시를 껐습니다."
+      );
+    });
+
+    el.pushMorningTimeSelect?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { morning_briefing_time: e.target.value },
+        `아침 브리핑 시각을 ${e.target.value}로 저장했습니다.`
+      );
+    });
+
+    el.pushMorningSkipOffdaysCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch({ morning_briefing_skip_offdays: e.target.checked });
+    });
+
+    el.pushEveningEnabledCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { evening_summary_enabled: e.target.checked },
+        e.target.checked ? "저녁 미완료 리마인더를 켰습니다." : "저녁 미완료 리마인더를 껐습니다."
+      );
+    });
+
+    el.pushEveningTimeSelect?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { evening_summary_time: e.target.value },
+        `저녁 리마인더 시각을 ${e.target.value}로 저장했습니다.`
+      );
+    });
+
+    el.pushPomodoroEnabledCheck?.addEventListener("change", (e) => {
+      void persistPushSettingsPatch(
+        { pomodoro_push_enabled: e.target.checked },
+        e.target.checked
+          ? "뽀모도로 백그라운드 종료 푸시를 켰습니다."
+          : "뽀모도로 백그라운드 종료 푸시를 껐습니다."
+      );
+      syncPomodoroPushSchedule();
+    });
+
+    const bindDigestTestBtn = (btn, digestType, label) => {
+      btn?.addEventListener("click", async () => {
+        if (isPushBusy) return;
+        btn.disabled = true;
+        const prev = btn.textContent;
+        btn.textContent = "발송 중...";
+        try {
+          const res = await PlannerAPI.sendTestDigestPush(digestType);
+          if (res?.delivered > 0) {
+            showToast(`${label} 미리보기를 ${res.delivered}개 기기로 보냈습니다.`, "🔔");
+          } else {
+            showToast(`${label} 미리보기 발송에 실패했습니다.`, "⚠️");
+          }
+          await refreshPushUiState();
+        } catch (err) {
+          showToast(`미리보기 실패: ${err.message}`, "⚠️");
+        } finally {
+          btn.textContent = prev;
+          renderPushStatusAndBanner();
+        }
+      });
+    };
+    bindDigestTestBtn(el.pushMorningTestBtn, "morning", "아침 브리핑");
+    bindDigestTestBtn(el.pushEveningTestBtn, "evening", "저녁 리마인더");
+
+    el.editNotifyModeSelect?.addEventListener("change", (e) => {
+      const mode = e.target.value;
+      el.editNotifyOffsetsChips?.classList.toggle("hidden", mode !== "custom");
+      if (mode === "custom" && el.editNotifyOffsetsChips) {
+        const checked = el.editNotifyOffsetsChips.querySelectorAll('input[type="checkbox"]:checked');
+        if (checked.length === 0) {
+          el.editNotifyOffsetsChips.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+            cb.checked = cb.value === "0" || cb.value === "10";
+          });
+        }
+      }
+    });
+
     el.settingsWidgetChecks?.querySelectorAll("input[data-widget]").forEach((cb) => {
       cb.addEventListener("change", () => {
         prefs.widgets[cb.dataset.widget] = cb.checked;
@@ -9007,6 +9285,7 @@
       pomoState.targetScheduleTitle = val ? findItemById(val)?.title || "" : "";
       pomoState.targetManualEmpty = !val;
       persistPomodoroRuntime();
+      if (pomoState.isRunning) syncPomodoroPushSchedule();
     });
     el.pomoPresetRow?.querySelectorAll(".pomo-preset-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -9312,6 +9591,7 @@
           : Boolean(prevEv?.done);
 
       const memoVal = doneVal ? PlannerAPI.clearSkipMemo(el.editMemo.value) : el.editMemo.value;
+      const notifyOffsetsVal = readEventModalNotifyOffsets();
       const payload = {
         date: dateVal,
         title: titleVal,
@@ -9320,6 +9600,7 @@
         end_at: endAt,
         done: doneVal,
         important: Boolean(el.editImportant?.checked),
+        notify_offsets: notifyOffsetsVal,
         memo: memoVal
       };
 
@@ -9353,6 +9634,7 @@
               end_at: prevEv.end_at,
               done: prevEv.done,
               important: Boolean(prevEv.important),
+              notify_offsets: Array.isArray(prevEv.notify_offsets) ? [...prevEv.notify_offsets] : null,
               memo: prevEv.memo || ""
             };
             editUndoEntry = pushUndoAction(`'${prevEv.title}' 수정`, async () => {
@@ -9837,7 +10119,12 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", async (event) => {
       const msg = event.data;
-      if (!msg || msg.type !== "muse:notification-click") return;
+      if (!msg) return;
+      if (msg.type === "muse:notification-action-done") {
+        await syncIfChanged(false, { force: true });
+        return;
+      }
+      if (msg.type !== "muse:notification-click") return;
       if (msg.date && /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(msg.date) && msg.date !== currentDate) {
         await loadDay(msg.date, false);
       }

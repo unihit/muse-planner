@@ -17,7 +17,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SCHEDULE_TYPES = ['schedule', 'task', 'reminder'] as const
 const SCHEDULE_SOURCES = ['muse', 'app'] as const
 const SCHEDULE_SELECT =
-  'id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, created_at, updated_at'
+  'id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, notify_offsets, created_at, updated_at'
+const ALLOWED_NOTIFY_OFFSETS = new Set([0, 5, 10, 15, 30, 60])
 const REALTIME_CHANNEL = 'muse-schedules'
 const REALTIME_EVENT = 'schedules_changed'
 const REALTIME_DDAY_EVENT = 'ddays_changed'
@@ -351,9 +352,31 @@ function toApiSchedule(row: Record<string, unknown>) {
     memo: row.memo ?? null,
     template_id: row.template_id ?? null,
     important: Boolean(row.important),
+    notify_offsets: Array.isArray(row.notify_offsets) ? row.notify_offsets : null,
     created_at: toKstIsoString(row.created_at),
     updated_at: toKstIsoString(row.updated_at),
   }
+}
+
+function parseNotifyOffsetsField(
+  raw: unknown,
+  fields: Record<string, string>,
+): number[] | null {
+  if (raw === null || raw === undefined) return null
+  if (!Array.isArray(raw)) {
+    fields.notify_offsets = 'notify_offsets는 정수 배열(0,5,10,15,30,60)이거나 null이어야 합니다.'
+    return null
+  }
+  const clean: number[] = []
+  for (const val of raw) {
+    const n = Number(val)
+    if (!Number.isInteger(n) || !ALLOWED_NOTIFY_OFFSETS.has(n)) {
+      fields.notify_offsets = 'notify_offsets에는 0, 5, 10, 15, 30, 60만 지정할 수 있습니다.'
+      return null
+    }
+    if (!clean.includes(n)) clean.push(n)
+  }
+  return clean.sort((a, b) => a - b)
 }
 
 function parseTimestamptzField(
@@ -593,6 +616,11 @@ async function createSchedule(req: Request, forceBacklog = false) {
     fields.important = 'important는 boolean 값이어야 합니다.'
   }
 
+  const notifyOffsetsVal =
+    'notify_offsets' in body
+      ? parseNotifyOffsetsField(body.notify_offsets, fields)
+      : null
+
   let memoVal: string | null = null
   if (body.memo !== undefined && body.memo !== null) {
     if (typeof body.memo !== 'string') {
@@ -624,6 +652,7 @@ async function createSchedule(req: Request, forceBacklog = false) {
       source: sourceVal,
       memo: memoVal,
       important: importantVal,
+      notify_offsets: notifyOffsetsVal,
     })
     .select(SCHEDULE_SELECT)
     .single()
@@ -747,6 +776,13 @@ async function updateSchedule(req: Request, id: string) {
       fields.important = 'important는 boolean 값이어야 합니다.'
     } else {
       updates.important = body.important
+    }
+  }
+
+  if ('notify_offsets' in body) {
+    const parsedOffsets = parseNotifyOffsetsField(body.notify_offsets, fields)
+    if (!fields.notify_offsets) {
+      updates.notify_offsets = parsedOffsets
     }
   }
 
@@ -941,7 +977,7 @@ async function handle(req: Request): Promise<Response> {
 }
 
 const ROUTINE_SELECT =
-  'id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, created_at, updated_at'
+  'id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, notify_offsets, created_at, updated_at'
 const TIME_HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
 
 function parseWeekdaysField(raw: unknown, fields: Record<string, string>): number[] {
@@ -1013,6 +1049,11 @@ async function createRoutine(req: Request) {
     }
   }
 
+  const notifyOffsets =
+    'notify_offsets' in body
+      ? parseNotifyOffsetsField(body.notify_offsets, fields)
+      : null
+
   if (Object.keys(fields).length > 0) {
     throw new ApiError(400, 'VALIDATION_ERROR', Object.values(fields)[0], fields)
   }
@@ -1028,6 +1069,7 @@ async function createRoutine(req: Request) {
       memo: typeof body.memo === 'string' && body.memo.trim() ? body.memo : null,
       enabled: body.enabled === undefined ? true : Boolean(body.enabled),
       skip_holidays: skipHolidays,
+      notify_offsets: notifyOffsets,
     })
     .select(ROUTINE_SELECT)
     .single()
@@ -1106,6 +1148,12 @@ async function updateRoutine(req: Request, id: string) {
       fields.skip_holidays = 'skip_holidays는 boolean 값이어야 합니다.'
     } else {
       updateBody.skip_holidays = body.skip_holidays
+    }
+  }
+  if ('notify_offsets' in body) {
+    const parsedOffsets = parseNotifyOffsetsField(body.notify_offsets, fields)
+    if (!fields.notify_offsets) {
+      updateBody.notify_offsets = parsedOffsets
     }
   }
 

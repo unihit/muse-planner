@@ -27,7 +27,8 @@ muse-planner/
 │   ├── routines.sql                         # 반복 루틴(`routine_templates`) 및 자동 반영 RPC
 │   ├── routines_skip_holidays.sql           # 루틴 공휴일 건너뛰기 확장 마이그레이션
 │   ├── ddays.sql                            # `planner_ddays` D-Day 카운트다운 테이블 마이그레이션
-│   └── push_notifications.sql               # Web Push 구독·알림 규칙·이력·pg_cron 마이그레이션
+│   ├── push_notifications.sql               # Web Push 구독·알림 규칙·이력·pg_cron 마이그레이션
+│   └── push_notifications_v2.sql            # 2단계 개별 알림·데일리 브리핑·뽀모도로 푸시 마이그레이션
 ├── supabase/functions/
 │   ├── planner-api/
 │   │   └── index.ts                         # Muse 연동용 독립 Edge Function (`planner-api`)
@@ -48,7 +49,7 @@ muse-planner/
 - **우측 요약 & 보조 위젯**: 오늘 진행률·시간 예산(월간 리포트와 동일 기준), 뽀모도로 집중 타이머, 핵심 Top 3(MIT), D-Day 카운트다운, 데일리 미니 습관, 퀵 스크래치패드, 위젯 순서 드래그/버튼 편집.
 - **반복 루틴 & 공휴일 제외**: 요일별 자동 생성 및 대한민국 공휴일·대체공휴일 건너뛰기 옵션 지원.
 - **탭형 설정 모달 & 자동 저장**: `일반 / 알림 / 루틴 / 프리셋 / 계정·정보` 5개 탭 구성, 모든 옵션 변경 즉시 자동 저장 및 앱 버전/변경 내역 제공.
-- **백그라운드 푸시 알림 (Web Push)**: 기기별 구독(PC·Android·iOS PWA) 등록, 정각/사전 알림(5·10·15·30분 전), 대상 필터(전체/중요+알림/알림만), KST 방해 금지 시간 설정, 테스트 푸시 지원.
+- **백그라운드 푸시 알림 (Web Push)**: 기기별 구독(PC·Android·iOS PWA), 정각/사전 알림(5·10·15·30분 전), 일정·루틴별 개별 알림(끄기/직접 지정), 아침 브리핑 & 저녁 미완료 리마인더, 뽀모도로 백그라운드 종료 알림, 알림 배너 즉시 액션(`✅ 완료`/`⏰ +10분`), KST 방해 금지 시간 지원.
 - **PWA & 업데이트 알림**: 배포 에셋 변경 자동 감지 배너 및 오프라인 캐시 폴백.
 
 ---

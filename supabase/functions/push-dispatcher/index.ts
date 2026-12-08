@@ -1,15 +1,19 @@
 // Muse Elastic Planner Web Push Dispatcher Edge Function
 // Handles:
-//   GET  /                    -> public VAPID config check
-//   POST { action: "config" } -> public VAPID config check
-//   POST { action: "test" }   -> user-authenticated test push to registered device(s)
-//   POST { action: "dispatch" }       -> pg_cron triggered schedule push dispatch
-//   POST { action: "apply-routines" } -> pg_cron daily routine materialization (00:05 KST)
+//   GET  /                               -> public VAPID config check
+//   POST { action: "config" }            -> public VAPID config check
+//   POST { action: "test" }              -> user-authenticated test push to registered device(s)
+//   POST { action: "test-digest" }       -> user-authenticated morning/evening digest preview push
+//   POST { action: "notification-action"}-> HMAC-signed notification action button handler
+//   POST { action: "dispatch" }          -> pg_cron triggered schedule/digest/pomodoro push dispatch
+//   POST { action: "apply-routines" }    -> pg_cron daily routine materialization (00:05 KST)
 
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import {
   importVapidPrivateKey,
   sendWebPush,
+  signActionToken,
+  verifyActionToken,
   type VapidConfig,
 } from './webpush.ts'
 
@@ -23,6 +27,9 @@ const CORS_HEADERS: Record<string, string> = {
 const SKIP_LINE_RE = /^\[건너뜀\](?: [^\r\n]*)?(?:\r?\n|$)/
 const ALLOWED_OFFSETS = new Set([0, 5, 10, 15, 30, 60])
 const HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const REALTIME_CHANNEL = 'muse-schedules'
+const REALTIME_EVENT = 'schedules_changed'
 
 interface PushSubscriptionRow {
   id: string
@@ -44,18 +51,43 @@ interface PushSettingsRow {
   quiet_start: string
   quiet_end: string
   quiet_bypass_important: boolean
+  morning_briefing_enabled: boolean
+  morning_briefing_time: string
+  morning_briefing_skip_offdays: boolean
+  evening_summary_enabled: boolean
+  evening_summary_time: string
+  pomodoro_push_enabled: boolean
 }
 
 interface ScheduleRow {
   id: string
   date: string
-  start_at: string
+  start_at: string | null
   end_at: string | null
   title: string
   type: 'schedule' | 'task' | 'reminder'
   done: boolean
   memo: string | null
   important?: boolean | null
+  notify_offsets?: number[] | null
+  source?: string | null
+}
+
+interface PomodoroPushRow {
+  user_id: string
+  mode: 'focus' | 'break'
+  duration_min: number
+  target_schedule_id: string | null
+  target_title: string | null
+  ends_at: string
+  sent_at: string | null
+}
+
+interface NotificationActionToken {
+  act: 'complete' | 'snooze10'
+  id: string
+  uid: string
+  exp: number
 }
 
 const DEFAULT_PUSH_SETTINGS: Omit<PushSettingsRow, 'user_id'> = {
@@ -67,6 +99,12 @@ const DEFAULT_PUSH_SETTINGS: Omit<PushSettingsRow, 'user_id'> = {
   quiet_start: '23:00',
   quiet_end: '07:00',
   quiet_bypass_important: true,
+  morning_briefing_enabled: false,
+  morning_briefing_time: '08:30',
+  morning_briefing_skip_offdays: false,
+  evening_summary_enabled: false,
+  evening_summary_time: '21:00',
+  pomodoro_push_enabled: true,
 }
 
 class ApiError extends Error {
@@ -279,6 +317,55 @@ function getKstHHMM(ms = Date.now()): string {
   return `${hour === '24' ? '00' : hour}:${minute}`
 }
 
+function getKstWeekday(dateStr: string): number {
+  return new Date(`${dateStr}T12:00:00+09:00`).getUTCDay()
+}
+
+function kstTimeToMs(dateStr: string, hhmm: string): number {
+  return Date.parse(`${dateStr}T${hhmm}:00+09:00`)
+}
+
+function getPushDispatcherEndpoint(): string {
+  const url = (Deno.env.get('SUPABASE_URL') ?? '').replace(/\/+$/, '')
+  return url ? `${url}/functions/v1/push-dispatcher` : ''
+}
+
+async function broadcastScheduleChange(
+  action: 'update',
+  details: { id: string; date: string | null; prevDate?: string | null; source?: string | null },
+) {
+  const url = (Deno.env.get('SUPABASE_URL') ?? '').replace(/\/+$/, '')
+  const key = dbKey()
+  if (!url || !key) return
+
+  const endpoint = `${url}/realtime/v1/api/broadcast/${REALTIME_CHANNEL}/events/${REALTIME_EVENT}`
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    apikey: key,
+  }
+  if (!key.startsWith('sb_')) {
+    headers.authorization = `Bearer ${key}`
+  }
+
+  try {
+    await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action,
+        id: details.id,
+        date: details.date ?? null,
+        prevDate: details.prevDate ?? null,
+        source: details.source ?? 'app',
+        at: new Date().toISOString(),
+      }),
+      signal: AbortSignal.timeout(1500),
+    })
+  } catch {
+    // ignore realtime broadcast failure
+  }
+}
+
 function normalizeSettings(userId: string, raw?: Partial<PushSettingsRow> | null): PushSettingsRow {
   const cleanOffsets = (arr: unknown, fallback: number[]) => {
     if (!Array.isArray(arr)) return fallback
@@ -316,6 +403,30 @@ function normalizeSettings(userId: string, raw?: Partial<PushSettingsRow> | null
       typeof raw?.quiet_bypass_important === 'boolean'
         ? raw.quiet_bypass_important
         : DEFAULT_PUSH_SETTINGS.quiet_bypass_important,
+    morning_briefing_enabled:
+      typeof raw?.morning_briefing_enabled === 'boolean'
+        ? raw.morning_briefing_enabled
+        : DEFAULT_PUSH_SETTINGS.morning_briefing_enabled,
+    morning_briefing_time:
+      typeof raw?.morning_briefing_time === 'string' && HHMM_RE.test(raw.morning_briefing_time)
+        ? raw.morning_briefing_time
+        : DEFAULT_PUSH_SETTINGS.morning_briefing_time,
+    morning_briefing_skip_offdays:
+      typeof raw?.morning_briefing_skip_offdays === 'boolean'
+        ? raw.morning_briefing_skip_offdays
+        : DEFAULT_PUSH_SETTINGS.morning_briefing_skip_offdays,
+    evening_summary_enabled:
+      typeof raw?.evening_summary_enabled === 'boolean'
+        ? raw.evening_summary_enabled
+        : DEFAULT_PUSH_SETTINGS.evening_summary_enabled,
+    evening_summary_time:
+      typeof raw?.evening_summary_time === 'string' && HHMM_RE.test(raw.evening_summary_time)
+        ? raw.evening_summary_time
+        : DEFAULT_PUSH_SETTINGS.evening_summary_time,
+    pomodoro_push_enabled:
+      typeof raw?.pomodoro_push_enabled === 'boolean'
+        ? raw.pomodoro_push_enabled
+        : DEFAULT_PUSH_SETTINGS.pomodoro_push_enabled,
   }
 }
 
@@ -348,8 +459,15 @@ function firstCleanMemoLine(memo: string | null | undefined): string {
   return line.length > 72 ? `${line.slice(0, 71)}…` : line
 }
 
-function buildScheduleNotificationPayload(ev: ScheduleRow, offsetMin: number) {
-  const startLabel = getKstHHMM(Date.parse(ev.start_at))
+async function buildScheduleNotificationPayload(
+  ev: ScheduleRow,
+  offsetMin: number,
+  userId: string,
+  actionSecret: string,
+  actionEndpoint: string,
+) {
+  const startMs = Date.parse(String(ev.start_at))
+  const startLabel = getKstHHMM(startMs)
   const endLabel =
     ev.type !== 'reminder' && ev.end_at ? getKstHHMM(Date.parse(ev.end_at)) : ''
   const timeLabel = endLabel ? `${startLabel} ~ ${endLabel}` : startLabel
@@ -370,9 +488,27 @@ function buildScheduleNotificationPayload(ev: ScheduleRow, offsetMin: number) {
 
   const memoPreview = firstCleanMemoLine(ev.memo)
   const body = memoPreview ? `${timeLabel} · ${memoPreview}` : timeLabel
-  const startMs = Date.parse(ev.start_at)
   const tag = `muse-sched-${ev.id}-${startMs}-${offsetMin}`
   const url = `./?date=${encodeURIComponent(ev.date)}&focus=${encodeURIComponent(ev.id)}`
+
+  const actions: Array<{ action: string; title: string }> = []
+  const actionTokens: Record<string, string> = {}
+
+  if (actionSecret && actionEndpoint) {
+    const exp = Math.floor(Date.now() / 1000) + 7200
+    if (ev.type !== 'reminder') {
+      actions.push({ action: 'complete', title: '✅ 완료' })
+      actionTokens.complete = await signActionToken(
+        { act: 'complete', id: ev.id, uid: userId, exp },
+        actionSecret,
+      )
+    }
+    actions.push({ action: 'snooze10', title: '⏰ +10분' })
+    actionTokens.snooze10 = await signActionToken(
+      { act: 'snooze10', id: ev.id, uid: userId, exp },
+      actionSecret,
+    )
+  }
 
   return {
     title,
@@ -382,6 +518,139 @@ function buildScheduleNotificationPayload(ev: ScheduleRow, offsetMin: number) {
     date: ev.date,
     scheduleId: ev.id,
     kind: 'schedule',
+    ...(actions.length ? { actions, actionEndpoint, actionTokens } : {}),
+  }
+}
+
+async function buildMorningBriefingPayload(todayKst: string) {
+  const [{ data: schedRows }, { data: dailyState }, { data: ddayRows }] = await Promise.all([
+    db()
+      .from('schedules')
+      .select('id, date, start_at, end_at, title, type, done, memo, important')
+      .eq('date', todayKst),
+    db()
+      .from('planner_daily_state')
+      .select('mit')
+      .eq('date', todayKst)
+      .maybeSingle(),
+    db()
+      .from('planner_ddays')
+      .select('title, target_date, icon')
+      .gte('target_date', todayKst)
+      .order('target_date', { ascending: true })
+      .limit(3),
+  ])
+
+  const active = ((Array.isArray(schedRows) ? schedRows : []) as ScheduleRow[]).filter(
+    (s) => !SKIP_LINE_RE.test(String(s.memo ?? '')),
+  )
+  const importantCount = active.filter((s) => Boolean(s.important)).length
+  const timedSorted = active
+    .filter((s) => Boolean(s.start_at))
+    .sort((a, b) => Date.parse(String(a.start_at)) - Date.parse(String(b.start_at)))
+  const firstTimed = timedSorted[0] ?? null
+
+  const mitItems = Array.isArray((dailyState as { mit?: unknown[] } | null)?.mit)
+    ? ((dailyState as { mit: Array<{ text?: string; done?: boolean }> }).mit).filter(
+        (m) => m && String(m.text ?? '').trim(),
+      )
+    : []
+
+  const todayMs = Date.parse(`${todayKst}T00:00:00Z`)
+  let nearestDdayLabel = ''
+  for (const d of (Array.isArray(ddayRows) ? ddayRows : []) as Array<{
+    title: string
+    target_date: string
+  }>) {
+    const diffDays = Math.round((Date.parse(`${d.target_date}T00:00:00Z`) - todayMs) / 86_400_000)
+    if (diffDays >= 0 && diffDays <= 7) {
+      nearestDdayLabel = `${diffDays === 0 ? 'D-Day' : `D-${diffDays}`} ${d.title}`
+      break
+    }
+  }
+
+  const title =
+    active.length > 0
+      ? `☀️ 오늘 일정 ${active.length}건${importantCount > 0 ? ` (★${importantCount})` : ''}`
+      : '☀️ 오늘 등록된 일정이 없습니다'
+
+  const parts: string[] = []
+  if (firstTimed?.start_at) {
+    parts.push(`첫 일정 ${getKstHHMM(Date.parse(firstTimed.start_at))} ${firstTimed.title}`)
+  } else if (active.length > 0) {
+    parts.push(`시간 미정 ${active.length}건`)
+  }
+  if (mitItems.length > 0) {
+    parts.push(`🎯 핵심 ${mitItems.length}건`)
+  }
+  if (nearestDdayLabel) {
+    parts.push(nearestDdayLabel)
+  }
+
+  return {
+    title,
+    body: parts.length ? parts.join(' · ') : '오늘 하루 일정을 가볍게 정리해 보세요!',
+    tag: `muse-digest-morning-${todayKst}`,
+    url: `./?date=${encodeURIComponent(todayKst)}`,
+    date: todayKst,
+    kind: 'digest',
+  }
+}
+
+async function buildEveningSummaryPayload(todayKst: string, includeWhenAllDone = false) {
+  const { data: schedRows } = await db()
+    .from('schedules')
+    .select('id, date, start_at, title, type, done, memo, important')
+    .eq('date', todayKst)
+
+  const eligible = ((Array.isArray(schedRows) ? schedRows : []) as ScheduleRow[]).filter(
+    (s) => s.type !== 'reminder' && !SKIP_LINE_RE.test(String(s.memo ?? '')),
+  )
+
+  const total = eligible.length
+  const doneCount = eligible.filter((s) => Boolean(s.done)).length
+  const remainingList = eligible
+    .filter((s) => !s.done)
+    .sort((a, b) => {
+      const impDiff = Number(Boolean(b.important)) - Number(Boolean(a.important))
+      if (impDiff !== 0) return impDiff
+      if (a.start_at && b.start_at) {
+        return Date.parse(a.start_at) - Date.parse(b.start_at)
+      }
+      return a.start_at ? -1 : b.start_at ? 1 : 0
+    })
+
+  const remaining = remainingList.length
+  const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0
+
+  if (remaining === 0) {
+    if (!includeWhenAllDone) return null
+    return {
+      title:
+        total > 0
+          ? `🌙 오늘 일정을 모두 완료했습니다! (${doneCount}/${total})`
+          : '🌙 오늘 미완료 일정이 없습니다',
+      body: '하루 마무리를 점검하거나 내일 일정을 미리 확인해 보세요.',
+      tag: `muse-digest-evening-${todayKst}`,
+      url: `./?date=${encodeURIComponent(todayKst)}`,
+      date: todayKst,
+      kind: 'digest',
+    }
+  }
+
+  const previewNames = remainingList
+    .slice(0, 2)
+    .map((s) => `${s.important ? '★' : ''}${s.title}`)
+    .join(', ')
+  const suffix = remaining > 2 ? ` 외 ${remaining - 2}건` : ''
+
+  return {
+    title: `🌙 미완료 일정 ${remaining}건 남음 (${doneCount}/${total} · ${pct}%)`,
+    body: `${previewNames}${suffix}`,
+    tag: `muse-digest-evening-${todayKst}`,
+    url: `./?date=${encodeURIComponent(todayKst)}`,
+    date: todayKst,
+    kind: 'digest',
   }
 }
 
@@ -496,9 +765,145 @@ async function handleTestPush(req: Request, body: Record<string, unknown>) {
   })
 }
 
+async function handleTestDigest(req: Request, body: Record<string, unknown>) {
+  const user = await requireAuthenticatedUser(req)
+  const vapid = await getVapidConfig()
+  const digestType = body.digestType === 'evening' ? 'evening' : 'morning'
+
+  const { data: subs, error } = await db()
+    .from('planner_push_subscriptions')
+    .select('id, user_id, endpoint, p256dh, auth, device_label, enabled')
+    .eq('user_id', user.id)
+    .eq('enabled', true)
+
+  if (error) {
+    throw new ApiError(500, 'DB_ERROR', '구독 기기 목록을 조회하지 못했습니다.')
+  }
+
+  const list = (Array.isArray(subs) ? subs : []) as PushSubscriptionRow[]
+  if (!list.length) {
+    throw new ApiError(404, 'NO_SUBSCRIPTIONS', '활성화된 푸시 구독 기기가 없습니다.')
+  }
+
+  const todayKst = getKstDateString()
+  const payload =
+    digestType === 'morning'
+      ? await buildMorningBriefingPayload(todayKst)
+      : await buildEveningSummaryPayload(todayKst, true)
+
+  const finalPayload = {
+    ...(payload as Record<string, unknown>),
+    tag: `muse-digest-preview-${digestType}-${Date.now()}`,
+  }
+  const res = await deliverToSubscriptions(list, finalPayload, vapid)
+  return jsonResponse({
+    ok: res.delivered > 0,
+    digestType,
+    ...res,
+  })
+}
+
+async function handleNotificationAction(body: Record<string, unknown>) {
+  const rawToken = typeof body.token === 'string' ? body.token.trim() : ''
+  const secret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  if (!secret) {
+    throw new ApiError(500, 'CONFIG_ERROR', 'PUSH_CRON_SECRET가 설정되지 않았습니다.')
+  }
+
+  const verified = await verifyActionToken<NotificationActionToken & Record<string, unknown>>(
+    rawToken,
+    secret,
+  )
+  if (
+    !verified ||
+    !UUID_RE.test(String(verified.id || '')) ||
+    (verified.act !== 'complete' && verified.act !== 'snooze10')
+  ) {
+    throw new ApiError(401, 'UNAUTHORIZED', '유효하지 않거나 만료된 알림 액션 토큰입니다.')
+  }
+
+  const { data: existing, error: fetchErr } = await db()
+    .from('schedules')
+    .select('id, date, start_at, end_at, title, type, done, memo, source')
+    .eq('id', verified.id)
+    .maybeSingle()
+
+  if (fetchErr) {
+    throw new ApiError(500, 'DB_ERROR', '일정을 조회하지 못했습니다.')
+  }
+  if (!existing) {
+    throw new ApiError(404, 'NOT_FOUND', '일정을 찾을 수 없습니다.')
+  }
+
+  const row = existing as ScheduleRow
+  if (verified.act === 'complete') {
+    const cleanMemo = String(row.memo ?? '').replace(SKIP_LINE_RE, '')
+    const updates: Record<string, unknown> = {
+      done: true,
+      done_at: new Date().toISOString(),
+    }
+    if (cleanMemo !== (row.memo ?? '')) {
+      updates.memo = cleanMemo || null
+    }
+    const { error: updErr } = await db().from('schedules').update(updates).eq('id', row.id)
+    if (updErr) throw new ApiError(500, 'DB_ERROR', '일정 완료 처리에 실패했습니다.')
+    await broadcastScheduleChange('update', {
+      id: row.id,
+      date: row.date,
+      source: row.source ?? 'app',
+    })
+    return jsonResponse({ ok: true, action: 'complete', id: row.id, date: row.date })
+  }
+
+  // snooze10
+  if (row.done) {
+    return jsonResponse({ ok: true, action: 'snooze10', id: row.id, skipped: true })
+  }
+  if (!row.start_at) {
+    throw new ApiError(400, 'NO_START_AT', '시작 시각이 없는 일정은 미룰 수 없습니다.')
+  }
+
+  const nextStartMs = Date.parse(row.start_at) + 10 * 60_000
+  const nextStartIso = new Date(nextStartMs).toISOString()
+  const nextDate = getKstDateString(nextStartMs)
+  const nextEndIso = row.end_at
+    ? new Date(Date.parse(row.end_at) + 10 * 60_000).toISOString()
+    : null
+
+  const { error: snoozeErr } = await db()
+    .from('schedules')
+    .update({
+      date: nextDate,
+      start_at: nextStartIso,
+      end_at: nextEndIso,
+    })
+    .eq('id', row.id)
+
+  if (snoozeErr) {
+    throw new ApiError(500, 'DB_ERROR', '일정 미루기에 실패했습니다.')
+  }
+
+  await broadcastScheduleChange('update', {
+    id: row.id,
+    date: nextDate,
+    prevDate: nextDate !== row.date ? row.date : null,
+    source: row.source ?? 'app',
+  })
+
+  return jsonResponse({
+    ok: true,
+    action: 'snooze10',
+    id: row.id,
+    date: nextDate,
+    start_at: nextStartIso,
+  })
+}
+
 async function handleDispatch(req: Request) {
   requireCronSecret(req)
   const vapid = await getVapidConfig()
+  const actionSecret = (Deno.env.get('PUSH_CRON_SECRET') ?? '').trim()
+  const actionEndpoint = getPushDispatcherEndpoint()
 
   const { data: allSubs, error: subErr } = await db()
     .from('planner_push_subscriptions')
@@ -525,7 +930,7 @@ async function handleDispatch(req: Request) {
   const { data: allSettings } = await db()
     .from('planner_push_settings')
     .select(
-      'user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important',
+      'user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important, morning_briefing_enabled, morning_briefing_time, morning_briefing_skip_offdays, evening_summary_enabled, evening_summary_time, pomodoro_push_enabled',
     )
     .in('user_id', userIds)
 
@@ -539,20 +944,42 @@ async function handleDispatch(req: Request) {
   const todayKst = getKstDateString(nowMs)
   const tomorrowKst = getKstDateString(nowMs + 86_400_000)
   const nowKstHHMM = getKstHHMM(nowMs)
+  const todayDow = getKstWeekday(todayKst)
 
-  const { data: scheduleRows, error: schedErr } = await db()
-    .from('schedules')
-    .select('id, date, start_at, end_at, title, type, done, memo, important')
-    .in('date', [yesterdayKst, todayKst, tomorrowKst])
-    .not('start_at', 'is', null)
-    .eq('done', false)
+  const [{ data: scheduleRows, error: schedErr }, { data: holidayRow }, { data: pomoRows }] =
+    await Promise.all([
+      db()
+        .from('schedules')
+        .select('id, date, start_at, end_at, title, type, done, memo, important, notify_offsets')
+        .in('date', [yesterdayKst, todayKst, tomorrowKst])
+        .not('start_at', 'is', null)
+        .eq('done', false),
+      db()
+        .from('planner_holidays')
+        .select('date')
+        .eq('date', todayKst)
+        .maybeSingle(),
+      db()
+        .from('planner_push_pomodoro')
+        .select('user_id, mode, duration_min, target_schedule_id, target_title, ends_at, sent_at')
+        .in('user_id', userIds)
+        .is('sent_at', null)
+        .lte('ends_at', new Date(nowMs).toISOString())
+        .gte('ends_at', new Date(nowMs - 5 * 60_000).toISOString()),
+    ])
 
   if (schedErr) {
     throw new ApiError(500, 'DB_ERROR', '일정 조회 실패')
   }
 
+  const isTodayHoliday = Boolean(holidayRow)
+  const isTodayOffday = todayDow === 0 || todayDow === 6 || isTodayHoliday
+
   const activeSchedules = ((Array.isArray(scheduleRows) ? scheduleRows : []) as ScheduleRow[])
     .filter((ev) => !SKIP_LINE_RE.test(String(ev.memo ?? '')))
+
+  let morningPayloadCache: Record<string, unknown> | null = null
+  let eveningPayloadCache: Record<string, unknown> | null | undefined = undefined
 
   let dispatched = 0
   let delivered = 0
@@ -565,8 +992,11 @@ async function handleDispatch(req: Request) {
 
     const quietNow = isQuietHours(nowKstHHMM, settings)
 
+    // 1) 일정/할 일/알림 시작 푸시 (개별 notify_offsets 우선 적용)
     for (const ev of activeSchedules) {
-      if (!matchesScope(ev, settings.target_scope)) continue
+      if (!ev.start_at) continue
+      const hasCustomOffsets = Array.isArray(ev.notify_offsets)
+      if (!hasCustomOffsets && !matchesScope(ev, settings.target_scope)) continue
       if (quietNow && !(settings.quiet_bypass_important && (Boolean(ev.important) || ev.type === 'reminder'))) {
         continue
       }
@@ -574,15 +1004,17 @@ async function handleDispatch(req: Request) {
       const startMs = Date.parse(ev.start_at)
       if (!Number.isFinite(startMs)) continue
 
-      const offsets =
-        ev.type === 'reminder' ? settings.reminder_offsets_min : settings.offsets_min
+      const offsets = hasCustomOffsets
+        ? (ev.notify_offsets as number[])
+        : ev.type === 'reminder'
+          ? settings.reminder_offsets_min
+          : settings.offsets_min
 
       for (const offsetMin of offsets) {
         const triggerMs = startMs - offsetMin * 60_000
         const lagMs = nowMs - triggerMs
         if (lagMs < -30_000 || lagMs > 120_000) continue
 
-        // Atomically claim this (user_id, schedule_id, scheduled_start_at, offset_min) slot
         const { data: claimed, error: claimErr } = await db()
           .from('planner_push_logs')
           .upsert(
@@ -607,7 +1039,13 @@ async function handleDispatch(req: Request) {
 
         const logId = claimed[0].id
         dispatched += 1
-        const payload = buildScheduleNotificationPayload(ev, offsetMin)
+        const payload = await buildScheduleNotificationPayload(
+          ev,
+          offsetMin,
+          userId,
+          actionSecret,
+          actionEndpoint,
+        )
         const result = await deliverToSubscriptions(userSubs, payload, vapid)
         delivered += result.delivered
         failed += result.failed
@@ -622,6 +1060,154 @@ async function handleDispatch(req: Request) {
           .eq('id', logId)
       }
     }
+
+    // 2) 아침 브리핑 푸시
+    if (
+      settings.morning_briefing_enabled &&
+      (!settings.morning_briefing_skip_offdays || !isTodayOffday)
+    ) {
+      const morningTargetMs = kstTimeToMs(todayKst, settings.morning_briefing_time)
+      const lagMs = nowMs - morningTargetMs
+      if (lagMs >= 0 && lagMs <= 5 * 60_000) {
+        const { data: claimed, error: claimErr } = await db()
+          .from('planner_push_digest_logs')
+          .upsert(
+            {
+              user_id: userId,
+              date: todayKst,
+              digest_type: 'morning',
+              delivered_count: 0,
+              failed_count: 0,
+            },
+            {
+              onConflict: 'user_id,date,digest_type',
+              ignoreDuplicates: true,
+            },
+          )
+          .select('id')
+
+        if (!claimErr && Array.isArray(claimed) && claimed.length > 0) {
+          if (!morningPayloadCache) {
+            morningPayloadCache = await buildMorningBriefingPayload(todayKst)
+          }
+          dispatched += 1
+          const result = await deliverToSubscriptions(userSubs, morningPayloadCache, vapid)
+          delivered += result.delivered
+          failed += result.failed
+          expiredRemoved += result.expiredRemoved
+          await db()
+            .from('planner_push_digest_logs')
+            .update({ delivered_count: result.delivered, failed_count: result.failed })
+            .eq('id', claimed[0].id)
+        }
+      }
+    }
+
+    // 3) 저녁 미완료 리마인더 (미완료 항목이 있을 때만 발송)
+    if (settings.evening_summary_enabled) {
+      const eveningTargetMs = kstTimeToMs(todayKst, settings.evening_summary_time)
+      const lagMs = nowMs - eveningTargetMs
+      if (lagMs >= 0 && lagMs <= 5 * 60_000) {
+        if (eveningPayloadCache === undefined) {
+          eveningPayloadCache = await buildEveningSummaryPayload(todayKst, false)
+        }
+        if (eveningPayloadCache) {
+          const { data: claimed, error: claimErr } = await db()
+            .from('planner_push_digest_logs')
+            .upsert(
+              {
+                user_id: userId,
+                date: todayKst,
+                digest_type: 'evening',
+                delivered_count: 0,
+                failed_count: 0,
+              },
+              {
+                onConflict: 'user_id,date,digest_type',
+                ignoreDuplicates: true,
+              },
+            )
+            .select('id')
+
+          if (!claimErr && Array.isArray(claimed) && claimed.length > 0) {
+            dispatched += 1
+            const result = await deliverToSubscriptions(userSubs, eveningPayloadCache, vapid)
+            delivered += result.delivered
+            failed += result.failed
+            expiredRemoved += result.expiredRemoved
+            await db()
+              .from('planner_push_digest_logs')
+              .update({ delivered_count: result.delivered, failed_count: result.failed })
+              .eq('id', claimed[0].id)
+          }
+        }
+      }
+    }
+  }
+
+  // 4) 뽀모도로 백그라운드 종료 푸시
+  for (const pomo of (Array.isArray(pomoRows) ? pomoRows : []) as PomodoroPushRow[]) {
+    const userSubs = subsByUser.get(pomo.user_id)
+    if (!userSubs?.length) continue
+    const settings = settingsByUser.get(pomo.user_id) ?? normalizeSettings(pomo.user_id, null)
+    if (!settings.enabled || !settings.pomodoro_push_enabled) continue
+
+    const { data: claimed, error: claimErr } = await db()
+      .from('planner_push_pomodoro')
+      .update({ sent_at: new Date().toISOString() })
+      .eq('user_id', pomo.user_id)
+      .eq('ends_at', pomo.ends_at)
+      .is('sent_at', null)
+      .select('user_id')
+
+    if (claimErr || !Array.isArray(claimed) || claimed.length === 0) continue
+
+    const isBreak = pomo.mode === 'break'
+    const endsMs = Date.parse(pomo.ends_at)
+    const actions: Array<{ action: string; title: string }> = []
+    const actionTokens: Record<string, string> = {}
+
+    if (
+      !isBreak &&
+      pomo.target_schedule_id &&
+      UUID_RE.test(pomo.target_schedule_id) &&
+      actionSecret &&
+      actionEndpoint
+    ) {
+      actions.push({ action: 'complete', title: '✅ 완료' })
+      actionTokens.complete = await signActionToken(
+        {
+          act: 'complete',
+          id: pomo.target_schedule_id,
+          uid: pomo.user_id,
+          exp: Math.floor(Date.now() / 1000) + 7200,
+        },
+        actionSecret,
+      )
+    }
+
+    const pomoPayload: Record<string, unknown> = {
+      title: isBreak ? '☕ 휴식 타이머 종료' : `🍅 ${pomo.duration_min}분 집중 완료!`,
+      body: pomo.target_title
+        ? `집중 대상: ${pomo.target_title}`
+        : isBreak
+          ? '다시 집중을 시작할 준비가 되었습니다.'
+          : '잠시 휴식을 취하거나 완료를 체크하세요.',
+      tag: `muse-pomo-${Number.isFinite(endsMs) ? endsMs : Date.now()}`,
+      url: pomo.target_schedule_id
+        ? `./?date=${encodeURIComponent(todayKst)}&focus=${encodeURIComponent(pomo.target_schedule_id)}`
+        : `./?date=${encodeURIComponent(todayKst)}`,
+      date: todayKst,
+      scheduleId: pomo.target_schedule_id || '',
+      kind: 'pomodoro',
+      ...(actions.length ? { actions, actionEndpoint, actionTokens } : {}),
+    }
+
+    dispatched += 1
+    const result = await deliverToSubscriptions(userSubs, pomoPayload, vapid)
+    delivered += result.delivered
+    failed += result.failed
+    expiredRemoved += result.expiredRemoved
   }
 
   return jsonResponse({
@@ -695,6 +1281,8 @@ async function handle(req: Request): Promise<Response> {
     })
   }
   if (action === 'test') return await handleTestPush(req, body)
+  if (action === 'test-digest') return await handleTestDigest(req, body)
+  if (action === 'notification-action') return await handleNotificationAction(body)
   if (action === 'dispatch') return await handleDispatch(req)
   if (action === 'apply-routines') return await handleApplyRoutines(req)
 

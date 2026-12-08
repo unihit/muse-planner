@@ -30,7 +30,7 @@
   const SCHEDULE_COLUMNS_LEGACY =
     "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, created_at, updated_at";
   const SCHEDULE_COLUMNS =
-    "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, created_at, updated_at";
+    "id, date, start_at, end_at, title, type, done, done_at, source, memo, template_id, important, notify_offsets, created_at, updated_at";
   let importantColumnSupported = true;
   const IMPORTANT_COLUMN_MIGRATION_ERR =
     "DB에 important 컬럼이 아직 없습니다. Supabase에서 backend/schedules_important.sql을 먼저 실행해 주세요.";
@@ -529,6 +529,21 @@
     };
   }
 
+  const PUSH_ALLOWED_OFFSETS = [0, 5, 10, 15, 30, 60];
+
+  function normalizeNotifyOffsets(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (!Array.isArray(raw)) return null;
+    const clean = [
+      ...new Set(
+        raw
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && PUSH_ALLOWED_OFFSETS.includes(n))
+      )
+    ];
+    return clean.sort((a, b) => a - b);
+  }
+
   function normalizeScheduleRecord(raw, fallbackDate) {
     raw = raw && typeof raw === "object" ? raw : {};
     const isBacklog = raw.date === null || (raw.date === undefined && fallbackDate === null);
@@ -584,6 +599,7 @@
       memo: raw.memo ?? "",
       template_id: raw.template_id ?? null,
       important: Boolean(raw.important),
+      notify_offsets: normalizeNotifyOffsets(raw.notify_offsets),
       start_at: isBacklog ? null : raw.start_at || (hasStartAt ? kstMinutesToIso(dateStr, startMin) : null),
       end_at: isBacklog ? null : raw.end_at || (hasEndAt ? kstMinutesToIso(dateStr, endMin) : null),
       hasStartAt,
@@ -1424,6 +1440,9 @@
       if (payload?.template_id !== undefined) {
         insertRow.template_id = payload.template_id ?? null;
       }
+      if (!isBacklog && payload?.notify_offsets !== undefined) {
+        insertRow.notify_offsets = normalizeNotifyOffsets(payload.notify_offsets);
+      }
       const { data, error } = await runScheduleQueryWithFallback((cols, useImportant) => {
         if (!useImportant && payload?.important) {
           throw new Error(IMPORTANT_COLUMN_MIGRATION_ERR);
@@ -1447,6 +1466,7 @@
         done: Boolean(payload.done),
         done_at: payload.done ? new Date().toISOString() : null,
         important: Boolean(payload?.important),
+        notify_offsets: isBacklog ? null : normalizeNotifyOffsets(payload?.notify_offsets),
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       },
@@ -1475,7 +1495,8 @@
     "source",
     "memo",
     "template_id",
-    "important"
+    "important",
+    "notify_offsets"
   ]);
 
   async function patchSchedule(id, patch, dateHint) {
@@ -1495,6 +1516,12 @@
       }
       if ("done" in updates && !("done_at" in updates)) {
         updates.done_at = updates.done ? new Date().toISOString() : null;
+      }
+      if ("notify_offsets" in updates) {
+        updates.notify_offsets = normalizeNotifyOffsets(updates.notify_offsets);
+      }
+      if (updates.date === null) {
+        updates.notify_offsets = null;
       }
       const wantsImportant = "important" in updates;
       const requestedImportant = Boolean(updates.important);
@@ -1536,6 +1563,11 @@
       memo: "memo" in patch ? patch.memo : prev.memo,
       template_id: "template_id" in patch ? patch.template_id : prev.template_id,
       important: "important" in patch ? Boolean(patch.important) : Boolean(prev.important),
+      notify_offsets: nextIsBacklog
+        ? null
+        : "notify_offsets" in patch
+          ? normalizeNotifyOffsets(patch.notify_offsets)
+          : normalizeNotifyOffsets(prev.notify_offsets),
       start_at: nextIsBacklog ? null : "start_at" in patch ? patch.start_at : prev.start_at,
       end_at: nextIsBacklog ? null : "end_at" in patch ? patch.end_at : prev.end_at,
       done: "done" in patch ? patch.done : prev.done,
@@ -1670,7 +1702,7 @@
   /* -------------------- 반복 루틴 템플릿 CRUD & 날짜별 적용 -------------------- */
 
   const ROUTINE_COLUMNS =
-    "id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, created_at, updated_at";
+    "id, title, type, start_time, duration_min, weekdays, memo, enabled, skip_holidays, notify_offsets, created_at, updated_at";
 
   const holidayYearCache = new Map();
   let lunarFormatter = null;
@@ -1856,6 +1888,7 @@
       memo: raw?.memo ?? "",
       enabled: raw?.enabled !== false,
       skip_holidays: Boolean(raw?.skip_holidays),
+      notify_offsets: normalizeNotifyOffsets(raw?.notify_offsets),
       created_at: raw?.created_at || null,
       updated_at: raw?.updated_at || null
     };
@@ -1945,6 +1978,7 @@
             source: "app",
             memo: tpl.memo || "",
             template_id: tpl.id,
+            notify_offsets: normalizeNotifyOffsets(tpl.notify_offsets),
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
           },
@@ -1991,7 +2025,8 @@
       weekdays: normalizeWeekdays(payload?.weekdays),
       memo: payload?.memo ? String(payload.memo) : null,
       enabled: payload?.enabled !== false,
-      skip_holidays: Boolean(payload?.skip_holidays)
+      skip_holidays: Boolean(payload?.skip_holidays),
+      notify_offsets: normalizeNotifyOffsets(payload?.notify_offsets)
     };
 
     const settings = getSettings();
@@ -2035,6 +2070,7 @@
     if ("memo" in patch) updateBody.memo = patch.memo ? String(patch.memo) : null;
     if ("enabled" in patch) updateBody.enabled = Boolean(patch.enabled);
     if ("skip_holidays" in patch) updateBody.skip_holidays = Boolean(patch.skip_holidays);
+    if ("notify_offsets" in patch) updateBody.notify_offsets = normalizeNotifyOffsets(patch.notify_offsets);
 
     const settings = getSettings();
     if (settings.mode === "supabase") {
@@ -2319,10 +2355,9 @@
   /* -------------------- Web Push 백그라운드 알림 어댑터 -------------------- */
 
   const PUSH_SETTINGS_COLUMNS =
-    "user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important, created_at, updated_at";
+    "user_id, enabled, target_scope, offsets_min, reminder_offsets_min, quiet_enabled, quiet_start, quiet_end, quiet_bypass_important, morning_briefing_enabled, morning_briefing_time, morning_briefing_skip_offdays, evening_summary_enabled, evening_summary_time, pomodoro_push_enabled, created_at, updated_at";
   const PUSH_SUBSCRIPTION_COLUMNS =
     "id, user_id, endpoint, device_label, enabled, last_success_at, last_error, created_at, updated_at";
-  const PUSH_ALLOWED_OFFSETS = [0, 5, 10, 15, 30, 60];
   const PUSH_HHMM_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
   const DEFAULT_PUSH_SETTINGS = {
     enabled: true,
@@ -2332,7 +2367,13 @@
     quiet_enabled: false,
     quiet_start: "23:00",
     quiet_end: "07:00",
-    quiet_bypass_important: true
+    quiet_bypass_important: true,
+    morning_briefing_enabled: false,
+    morning_briefing_time: "08:30",
+    morning_briefing_skip_offdays: false,
+    evening_summary_enabled: false,
+    evening_summary_time: "21:00",
+    pomodoro_push_enabled: true
   };
   let cachedPushConfig = null;
 
@@ -2380,7 +2421,31 @@
       quiet_bypass_important:
         typeof src.quiet_bypass_important === "boolean"
           ? src.quiet_bypass_important
-          : DEFAULT_PUSH_SETTINGS.quiet_bypass_important
+          : DEFAULT_PUSH_SETTINGS.quiet_bypass_important,
+      morning_briefing_enabled:
+        typeof src.morning_briefing_enabled === "boolean"
+          ? src.morning_briefing_enabled
+          : DEFAULT_PUSH_SETTINGS.morning_briefing_enabled,
+      morning_briefing_time:
+        typeof src.morning_briefing_time === "string" && PUSH_HHMM_RE.test(src.morning_briefing_time)
+          ? src.morning_briefing_time
+          : DEFAULT_PUSH_SETTINGS.morning_briefing_time,
+      morning_briefing_skip_offdays:
+        typeof src.morning_briefing_skip_offdays === "boolean"
+          ? src.morning_briefing_skip_offdays
+          : DEFAULT_PUSH_SETTINGS.morning_briefing_skip_offdays,
+      evening_summary_enabled:
+        typeof src.evening_summary_enabled === "boolean"
+          ? src.evening_summary_enabled
+          : DEFAULT_PUSH_SETTINGS.evening_summary_enabled,
+      evening_summary_time:
+        typeof src.evening_summary_time === "string" && PUSH_HHMM_RE.test(src.evening_summary_time)
+          ? src.evening_summary_time
+          : DEFAULT_PUSH_SETTINGS.evening_summary_time,
+      pomodoro_push_enabled:
+        typeof src.pomodoro_push_enabled === "boolean"
+          ? src.pomodoro_push_enabled
+          : DEFAULT_PUSH_SETTINGS.pomodoro_push_enabled
     };
   }
 
@@ -2532,6 +2597,65 @@
     return data;
   }
 
+  async function sendTestDigestPush(digestType = "morning") {
+    if (getSettings().mode !== "supabase") {
+      throw new Error("계정 로그인 후 브리핑 테스트 푸시를 보낼 수 있습니다.");
+    }
+    const session = await requireSupabaseSession();
+    const res = await fetch(`${SUPABASE_DEFAULT_URL}/functions/v1/push-dispatcher`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPABASE_DEFAULT_ANON_KEY,
+        Authorization: `Bearer ${session.access_token}`
+      },
+      body: JSON.stringify({
+        action: "test-digest",
+        digestType: digestType === "evening" ? "evening" : "morning"
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error?.message || "브리핑 테스트 푸시 발송에 실패했습니다.");
+    }
+    return data;
+  }
+
+  async function schedulePomodoroPush({
+    mode = "focus",
+    duration_min = 25,
+    target_schedule_id = "",
+    target_title = "",
+    ends_at
+  }) {
+    if (getSettings().mode !== "supabase") return null;
+    const session = await getSupabaseSession().catch(() => null);
+    if (!session?.user?.id || !ends_at) return null;
+    const sb = await getSupabaseClient();
+    const { error } = await sb.from("planner_push_pomodoro").upsert(
+      {
+        user_id: session.user.id,
+        mode: mode === "break" ? "break" : "focus",
+        duration_min: clampInt(duration_min, 1, 180, 25),
+        target_schedule_id: target_schedule_id ? String(target_schedule_id).slice(0, 120) : null,
+        target_title: target_title ? String(target_title).trim().slice(0, 120) : null,
+        ends_at: new Date(ends_at).toISOString(),
+        sent_at: null
+      },
+      { onConflict: "user_id" }
+    );
+    if (error) return null;
+    return true;
+  }
+
+  async function cancelPomodoroPush() {
+    if (getSettings().mode !== "supabase") return;
+    const session = await getSupabaseSession().catch(() => null);
+    if (!session?.user?.id) return;
+    const sb = await getSupabaseClient();
+    await sb.from("planner_push_pomodoro").delete().eq("user_id", session.user.id);
+  }
+
   global.PlannerAPI = {
     KST_TIMEZONE,
     SCHEDULE_COLUMNS,
@@ -2617,6 +2741,10 @@
     fetchPushSubscriptions,
     upsertPushSubscription,
     deletePushSubscription,
-    sendTestPush
+    sendTestPush,
+    normalizeNotifyOffsets,
+    sendTestDigestPush,
+    schedulePomodoroPush,
+    cancelPomodoroPush
   };
 })(typeof window !== "undefined" ? window : globalThis);

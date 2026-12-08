@@ -24,7 +24,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" crossorigin href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css" />
-  <link rel="stylesheet" href="./css/style.css?v=20261208-01" />
+  <link rel="stylesheet" href="./css/style.css?v=20261208-02" />
 </head>
 <body>
   <!-- 로그인 화면 (가계부와 동일 Supabase Auth) -->
@@ -664,6 +664,24 @@
             <span>★ 중요 강조</span>
           </label>
         </div>
+        <div id="editNotifyField" class="notify-override-box">
+          <div class="notify-override-head">
+            <label for="editNotifyModeSelect">🔔 푸시 알림</label>
+            <select id="editNotifyModeSelect" aria-label="개별 일정 푸시 알림 방식">
+              <option value="default">전역 규칙 따름 (기본값)</option>
+              <option value="mute">🔕 이 일정 알림 끄기</option>
+              <option value="custom">🔔 직접 시점 지정</option>
+            </select>
+          </div>
+          <div id="editNotifyOffsetsChips" class="push-offset-chips hidden">
+            <label class="settings-toggle"><input type="checkbox" value="0" checked /><span>정각</span></label>
+            <label class="settings-toggle"><input type="checkbox" value="5" /><span>5분 전</span></label>
+            <label class="settings-toggle"><input type="checkbox" value="10" checked /><span>10분 전</span></label>
+            <label class="settings-toggle"><input type="checkbox" value="15" /><span>15분 전</span></label>
+            <label class="settings-toggle"><input type="checkbox" value="30" /><span>30분 전</span></label>
+            <label class="settings-toggle"><input type="checkbox" value="60" /><span>1시간 전</span></label>
+          </div>
+        </div>
         <label class="field">
           <span class="memo-label-row">
             <span>메모</span>
@@ -1089,7 +1107,86 @@
           </div>
         </section>
 
-        <!-- 알림 3. 포그라운드 브라우저 알림 -->
+        <!-- 알림 3. 데일리 브리핑 & 집중 타이머 푸시 -->
+        <section class="settings-section" id="settingsPushDigestSection">
+          <div class="settings-section-head">
+            <h4>☀️ 데일리 브리핑 &amp; 집중 타이머 푸시</h4>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>아침 브리핑</strong>
+              <span>오늘 일정 수·첫 일정·핵심 Top 3·임박한 D-Day를 요약해 발송합니다.</span>
+            </div>
+            <div class="settings-control push-digest-controls">
+              <label class="settings-toggle">
+                <input id="pushMorningEnabledCheck" type="checkbox" />
+                <span>사용</span>
+              </label>
+              <select id="pushMorningTimeSelect" aria-label="아침 브리핑 시각">
+                <option value="06:00">06:00</option>
+                <option value="06:30">06:30</option>
+                <option value="07:00">07:00</option>
+                <option value="07:30">07:30</option>
+                <option value="08:00">08:00</option>
+                <option value="08:30" selected>08:30</option>
+                <option value="09:00">09:00</option>
+                <option value="09:30">09:30</option>
+                <option value="10:00">10:00</option>
+                <option value="10:30">10:30</option>
+                <option value="11:00">11:00</option>
+              </select>
+              <label class="settings-toggle" title="토·일 및 대한민국 공휴일에는 발송하지 않음">
+                <input id="pushMorningSkipOffdaysCheck" type="checkbox" />
+                <span>휴일 제외</span>
+              </label>
+              <button type="button" id="pushMorningTestBtn" class="btn-secondary btn-xs" disabled>미리보기</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>저녁 미완료 리마인더</strong>
+              <span>아직 완료하지 않은 오늘 일정이 남아 있을 때만 요약 알림을 보냅니다.</span>
+            </div>
+            <div class="settings-control push-digest-controls">
+              <label class="settings-toggle">
+                <input id="pushEveningEnabledCheck" type="checkbox" />
+                <span>사용</span>
+              </label>
+              <select id="pushEveningTimeSelect" aria-label="저녁 미완료 리마인더 시각">
+                <option value="18:00">18:00</option>
+                <option value="18:30">18:30</option>
+                <option value="19:00">19:00</option>
+                <option value="19:30">19:30</option>
+                <option value="20:00">20:00</option>
+                <option value="20:30">20:30</option>
+                <option value="21:00" selected>21:00</option>
+                <option value="21:30">21:30</option>
+                <option value="22:00">22:00</option>
+                <option value="22:30">22:30</option>
+                <option value="23:00">23:00</option>
+                <option value="23:30">23:30</option>
+              </select>
+              <button type="button" id="pushEveningTestBtn" class="btn-secondary btn-xs" disabled>미리보기</button>
+            </div>
+          </div>
+
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <strong>뽀모도로 백그라운드 종료 푸시</strong>
+              <span>집중·휴식 타이머를 켜고 화면을 꺼도 종료 시각에 푸시 알림으로 알려줍니다.</span>
+            </div>
+            <div class="settings-control">
+              <label class="settings-toggle">
+                <input id="pushPomodoroEnabledCheck" type="checkbox" checked />
+                <span>사용</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 알림 4. 포그라운드 브라우저 알림 -->
         <section class="settings-section" id="settingsForegroundNotifySection">
           <div class="settings-section-head">
             <h4>💻 브라우저 화면 알림 (포그라운드)</h4>
@@ -1150,6 +1247,18 @@
                 <input id="routineSkipHolidaysCheck" type="checkbox" />
                 <span>공휴일 제외</span>
               </label>
+            </div>
+            <div class="routine-form-row">
+              <label class="routine-notify-label" for="routineNotifySelect">🔔 푸시 알림</label>
+              <select id="routineNotifySelect" aria-label="루틴 푸시 알림 방식">
+                <option value="default">전역 규칙 (기본값)</option>
+                <option value="mute">🔕 알림 끄기</option>
+                <option value="0">🔔 정각만</option>
+                <option value="10">🔔 10분 전만</option>
+                <option value="0,10">🔔 정각 + 10분 전</option>
+                <option value="0,30">🔔 정각 + 30분 전</option>
+                <option value="0,60">🔔 정각 + 1시간 전</option>
+              </select>
             </div>
             <div id="routineWeekdayBar" class="routine-weekday-bar">
               <div class="routine-weekday-presets">
@@ -1278,7 +1387,7 @@
         <section class="settings-section" id="settingsVersionSection">
           <div class="settings-section-head">
             <h4>ℹ️ 앱 정보 &amp; 업데이트 내역</h4>
-            <span id="appVersionBadge" class="version-badge">v1.6.0</span>
+            <span id="appVersionBadge" class="version-badge">v1.7.0</span>
           </div>
 
           <details id="changelogDetails" class="version-changelog-details">
@@ -1291,7 +1400,7 @@
 
       <div class="modal-footer settings-modal-footer">
         <div class="settings-footer-meta">
-          <span id="settingsFooterVersion" class="settings-footer-version">v1.6.0</span>
+          <span id="settingsFooterVersion" class="settings-footer-version">v1.7.0</span>
           <span class="api-note">모든 설정은 변경 즉시 자동 저장됩니다.</span>
         </div>
         <div class="footer-right">
@@ -1368,8 +1477,8 @@
   <!-- 토스트 알림 -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="./js/api.js?v=20261208-01"></script>
-  <script src="./js/app.js?v=20261208-01"></script>
+  <script src="./js/api.js?v=20261208-02"></script>
+  <script src="./js/app.js?v=20261208-02"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

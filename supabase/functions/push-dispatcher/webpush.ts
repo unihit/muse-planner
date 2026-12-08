@@ -313,3 +313,57 @@ export async function sendWebPush(
     errorText: errorText || `HTTP ${res.status}`,
   };
 }
+
+const textDecoder = new TextDecoder();
+
+async function importHmacKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
+}
+
+export async function signActionToken(
+  payload: Record<string, unknown>,
+  secret: string,
+): Promise<string> {
+  const payloadB64 = base64UrlEncode(textEncoder.encode(JSON.stringify(payload)));
+  const key = await importHmacKey(secret);
+  const sigBuf = await crypto.subtle.sign('HMAC', key, textEncoder.encode(payloadB64));
+  const sigB64 = base64UrlEncode(new Uint8Array(sigBuf));
+  return `${payloadB64}.${sigB64}`;
+}
+
+export async function verifyActionToken<T extends Record<string, unknown>>(
+  token: string,
+  secret: string,
+): Promise<T | null> {
+  if (!token || !secret) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const [payloadB64, sigB64] = parts;
+
+  try {
+    const key = await importHmacKey(secret);
+    const sigBytes = base64UrlDecode(sigB64);
+    const ok = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes,
+      textEncoder.encode(payloadB64),
+    );
+    if (!ok) return null;
+
+    const parsed = JSON.parse(textDecoder.decode(base64UrlDecode(payloadB64))) as T;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
