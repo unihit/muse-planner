@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.7.2";
+  const APP_VERSION = "v1.7.3";
   const APP_CHANGELOG = [
+    {
+      version: "v1.7.3",
+      date: "2026-12-09",
+      items: [
+        "모바일 화면에서 '새 버전이 나왔어요' 업데이트 배너가 화면 전체 높이로 세로 확장되던 CSS 우선순위 버그 수정"
+      ]
+    },
     {
       version: "v1.7.2",
       date: "2026-12-08",

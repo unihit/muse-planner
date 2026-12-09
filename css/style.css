@@ -5762,19 +5762,6 @@ html[data-theme="light"] .routine-notify-badge {
   .toast {
     bottom: calc(118px + env(safe-area-inset-bottom));
   }
-  .update-banner {
-    top: calc(56px + env(safe-area-inset-top));
-    bottom: auto;
-    left: 16px;
-    right: 16px;
-    margin: 0 auto;
-    width: fit-content;
-    max-width: calc(100vw - 32px);
-    padding: 7px 8px 7px 13px;
-    font-size: 12.5px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
-    animation: updateBannerRise 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
-  }
 }
 
 /* ---------- 새 버전 업데이트 배너 ---------- */
@@ -5882,6 +5869,22 @@ html[data-theme="light"] .routine-notify-badge {
 .update-banner__dismiss:hover {
   background: rgba(255, 255, 255, 0.12);
   color: #fff;
+}
+
+@media (max-width: 960px) {
+  .update-banner {
+    top: calc(56px + env(safe-area-inset-top));
+    bottom: auto;
+    left: 16px;
+    right: 16px;
+    margin: 0 auto;
+    width: fit-content;
+    max-width: calc(100vw - 32px);
+    padding: 7px 8px 7px 13px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+    animation: updateBannerRise 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
 }
 
 @media (max-width: 640px) {
