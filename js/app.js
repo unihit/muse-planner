@@ -10,8 +10,16 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.8.0";
+  const APP_VERSION = "v1.8.1";
   const APP_CHANGELOG = [
+    {
+      version: "v1.8.1",
+      date: "2026-12-10",
+      items: [
+        "타임라인 일정 블록과 좌측 도크 카드에서 색상 강조와 중복되던 표시용 별(★) 배지를 제거해 제목 가독성을 개선 (퀵 액션·도크의 ★ 토글 버튼 및 검색·월간 리포트·알림 마커의 ★ 표시는 유지)",
+        "중요 일정 강조 색상을 보라색에서 로즈/코랄 레드 톤으로 변경해 일반 일정(파랑)·할 일(초록)·TOP 1~3(골드)·NOW(빨강)과 더욱 자연스럽게 구분되도록 개선"
+      ]
+    },
     {
       version: "v1.8.0",
       date: "2026-12-10",
@@ -4148,7 +4156,7 @@
           card.innerHTML = `
             <div class="dock-card-top">
               ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-              <div class="dock-card-title" title="클릭하여 편집">${isSkipped ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${escapeHtml(item.title)}</div>
+              <div class="dock-card-title" title="클릭하여 편집">${isSkipped ? "↷ 건너뜀 · " : ""}${escapeHtml(item.title)}</div>
             </div>
             <div class="dock-card-meta">
               <span>${TYPE_META[item.type]?.label || "일정"}${hMeta.mitBadge ? ` ${hMeta.mitBadge}` : ""}</span>
@@ -4300,7 +4308,7 @@
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
                   <span><span class="placed-time-badge">${escapeHtml(timeLabel)}</span> · ${TYPE_META[item.type]?.label || "일정"}${hMeta.mitBadge ? ` ${hMeta.mitBadge}` : ""}</span>
@@ -4421,7 +4429,7 @@
               card.innerHTML = `
                 <div class="dock-card-top">
                   ${checkable ? `<input type="checkbox" class="event-check" ${item.done ? "checked" : ""} title="완료 체크" />` : ""}
-                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${hMeta.importantBadge}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
+                  <div class="dock-card-title" title="클릭하여 편집">${PlannerAPI.isScheduleSkipped(item) ? "↷ 건너뜀 · " : ""}${notifyBadge ? `${notifyBadge} ` : ""}${escapeHtml(item.title)}</div>
                 </div>
                 <div class="dock-card-meta">
                   <span>${TYPE_META[item.type]?.label || "할 일"}</span>
@@ -4751,7 +4759,6 @@
           <div class="event-badges">
             ${isNow ? `<span class="badge-now">NOW</span>` : ""}
             ${hMeta.mitBadge}
-            ${hMeta.importantBadge}
             ${notifyBadge}
             ${routineBadge}
             ${linkBadge}
@@ -4770,7 +4777,7 @@
           <div class="event-quick-info">
             <div class="event-quick-title-row">
               <span class="event-quick-title">${PlannerAPI.isScheduleSkipped(ev) ? "↷ 건너뜀 · " : ""}${escapeHtml(ev.title)}</span>
-              <div class="event-quick-badges">${hMeta.mitBadge}${hMeta.importantBadge}${notifyBadge}${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
+              <div class="event-quick-badges">${hMeta.mitBadge}${notifyBadge}${routineBadge}${linkBadge}${typeBadge}${srcBadge}</div>
             </div>
             <div class="event-quick-time">${escapeHtml(timeText)}</div>
           </div>
