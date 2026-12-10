@@ -718,7 +718,7 @@ main {
 
   #detailList .empty {
     min-height: 100%;
-    padding: 0;
+    padding: 0 14px;
   }
 }
 
@@ -786,6 +786,10 @@ main {
 
 .item-list li:hover {
   background: var(--surface-2);
+}
+
+.item-list li.empty:hover {
+  background: transparent;
 }
 
 .item-list li > span:first-child {
@@ -1476,6 +1480,13 @@ main {
   display: flex;
   align-items: center;
   justify-content: center;
+  line-height: 1.6;
+}
+
+@media (max-width: 1080px) {
+  #detailList .empty {
+    padding: 26px 14px;
+  }
 }
 
 .sr-only {

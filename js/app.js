@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.7.3";
+  const APP_VERSION = "v1.7.4";
   const APP_CHANGELOG = [
+    {
+      version: "v1.7.4",
+      date: "2026-12-10",
+      items: [
+        "월간 리포트에서 이번 달이 아닌 다른 달로 이동할 때 1일이 기본 선택 표시되던 동작을 제거하고, 날짜 클릭 전까지 선택 안내 상태를 표시하도록 개선"
+      ]
+    },
     {
       version: "v1.7.3",
       date: "2026-12-09",

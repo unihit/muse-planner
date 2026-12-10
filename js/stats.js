@@ -7,7 +7,7 @@
   const requestedMonth = new URLSearchParams(location.search).get('month');
   const initialToday = getToday();
   let month = validMonth(requestedMonth) ? requestedMonth : initialToday.slice(0, 7);
-  let selected = month === initialToday.slice(0, 7) ? initialToday : `${month}-01`;
+  let selected = month === initialToday.slice(0, 7) ? initialToday : null;
   let items = [];
   let routineTemplates = [];
   let requestId = 0;
@@ -444,6 +444,21 @@
   }
   function renderDetail(rowsOverride) {
     const today = getToday();
+    if (!selected) {
+      const [yy, mm] = month.split('-');
+      $('detailTitle').textContent = '날짜를 선택해 주세요';
+      $('detailSummary').textContent = `${Number(yy)}년 ${Number(mm)}월`;
+      $('detailProgress').hidden = true;
+      $('detailProgress').replaceChildren();
+      $('detailList').replaceChildren(
+        text('li', '달력에서 날짜를 클릭하면 해당 날짜의 일정과 완료 내역을 확인할 수 있어요.', 'empty')
+      );
+      $('openDay').hidden = true;
+      $('openDay').removeAttribute('href');
+      return;
+    }
+    $('detailProgress').hidden = false;
+    $('openDay').hidden = false;
     const rawRows = rowsOverride || rowsOn(selected);
     const rows = typeof api.sortSchedules === 'function' ? api.sortSchedules([...rawRows]) : rawRows;
     const stats = statistics(rows);
@@ -475,9 +490,9 @@
     $('openDay').href = `./index.html?date=${selected}`;
   }
   function selectDay(date, rowsOverride) {
-    selected = date;
+    selected = date || null;
     $('calendar').querySelectorAll('button').forEach((button) => {
-      const active = button.dataset.date === date;
+      const active = Boolean(selected) && button.dataset.date === selected;
       button.classList.toggle('selected', active);
       button.setAttribute('aria-pressed', String(active));
     });
@@ -552,7 +567,10 @@
     const trailing = (7 - (offset + days) % 7) % 7;
     for (let i = 0; i < trailing; i++) calendarNodes.push(text('div', '', 'blank'));
     $('calendar').replaceChildren(...calendarNodes);
-    selectDay(selected, byDate.get(selected) || []);
+    if (selected && !selected.startsWith(`${month}-`)) {
+      selected = month === currentMonth ? today : null;
+    }
+    selectDay(selected, selected ? byDate.get(selected) || [] : []);
     const weeks = [];
     for (let start = 1; start <= days; ) {
       const finish = Math.min(days, start + (start === 1 ? 6 - offset : 6));
@@ -665,7 +683,7 @@
   function change(value) {
     if (!validMonth(value)) { $('reportMonth').value = month;return; }
     const today = getToday();
-    month = value;selected = month === today.slice(0, 7) ? today : `${month}-01`;
+    month = value;selected = month === today.slice(0, 7) ? today : null;
     void load();
   }
   $('reportMonth').addEventListener('change', (event) => change(event.target.value));
