@@ -121,6 +121,8 @@
     showBacklogList: true,
     backlogCollapsed: false,
     reminderCollapsed: false,
+    leftSidebarCollapsed: false,
+    rightSidebarCollapsed: false,
     widgetOrder: ["summary", "pomodoro", "mit", "dday", "habits", "memo"],
     widgets: {
       summary: true,
@@ -388,6 +390,14 @@
       showBacklogList: typeof parsed.showBacklogList === "boolean" ? parsed.showBacklogList : DEFAULT_PREFS.showBacklogList,
       backlogCollapsed: typeof parsed.backlogCollapsed === "boolean" ? parsed.backlogCollapsed : DEFAULT_PREFS.backlogCollapsed,
       reminderCollapsed: typeof parsed.reminderCollapsed === "boolean" ? parsed.reminderCollapsed : DEFAULT_PREFS.reminderCollapsed,
+      leftSidebarCollapsed:
+        typeof parsed.leftSidebarCollapsed === "boolean"
+          ? parsed.leftSidebarCollapsed
+          : DEFAULT_PREFS.leftSidebarCollapsed,
+      rightSidebarCollapsed:
+        typeof parsed.rightSidebarCollapsed === "boolean"
+          ? parsed.rightSidebarCollapsed
+          : DEFAULT_PREFS.rightSidebarCollapsed,
       widgetOrder: [...new Set([
         ...(Array.isArray(parsed.widgetOrder) ? parsed.widgetOrder.filter((key) => DEFAULT_PREFS.widgetOrder.includes(key)) : []),
         ...DEFAULT_PREFS.widgetOrder

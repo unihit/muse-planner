@@ -10,8 +10,17 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.7.4";
+  const APP_VERSION = "v1.8.0";
   const APP_CHANGELOG = [
+    {
+      version: "v1.8.0",
+      date: "2026-12-10",
+      items: [
+        "PC 화면에서 좌·우 사이드바를 개별적으로 접기(자동 숨김) 또는 고정 전환할 수 있는 기능 추가 (헤더 버튼, 좌·우 미니 핸들, 설정, Ctrl+K 명령 팔레트, Alt+[ / Alt+])",
+        "접힘 상태에서 좌·우 미니 핸들에 마우스를 올리면 사이드바가 오버레이로 펼쳐지고 치우면 자동으로 접히며, 입력·편집·드래그 중에는 자연스럽게 유지/연동되도록 구현",
+        "사이드바 접힘 상태를 계정 설정에 포함해 다른 PC에서도 동일하게 동기화되도록 지원"
+      ]
+    },
     {
       version: "v1.7.4",
       date: "2026-12-10",
@@ -296,7 +305,13 @@
     apiSourceLabel: document.getElementById("apiSourceLabel"),
     apiSyncTimeLabel: document.getElementById("apiSyncTimeLabel"),
 
+    workspaceGrid: document.getElementById("workspaceGrid"),
     stagingDock: document.getElementById("stagingDock"),
+    rightPanel: document.getElementById("rightPanel"),
+    leftSidebarHandle: document.getElementById("leftSidebarHandle"),
+    rightSidebarHandle: document.getElementById("rightSidebarHandle"),
+    leftSidebarToggleBtn: document.getElementById("leftSidebarToggleBtn"),
+    rightSidebarToggleBtn: document.getElementById("rightSidebarToggleBtn"),
     stagedCountBadge: document.getElementById("stagedCountBadge"),
     mobileTabBar: document.getElementById("mobileTabBar"),
     mobileDockBadge: document.getElementById("mobileDockBadge"),
@@ -523,6 +538,8 @@
     showBacklogListCheck: document.getElementById("showBacklogListCheck"),
     showPresetBarCheck: document.getElementById("showPresetBarCheck"),
     showPresetBarPresetTabCheck: document.getElementById("showPresetBarPresetTabCheck"),
+    leftSidebarCollapsedCheck: document.getElementById("leftSidebarCollapsedCheck"),
+    rightSidebarCollapsedCheck: document.getElementById("rightSidebarCollapsedCheck"),
     settingsWidgetChecks: document.getElementById("settingsWidgetChecks"),
     resetPresetsBtn: document.getElementById("resetPresetsBtn"),
     resetAllPrefsBtn: document.getElementById("resetAllPrefsBtn"),
@@ -3411,6 +3428,258 @@
     lastRenderedMitLinksSig = getMitLinkedIdSignature();
   }
 
+  const DESKTOP_SIDEBAR_MQ = window.matchMedia("(min-width: 961px)");
+  const sidebarPeekState = {
+    left: {
+      open: false,
+      handleHovered: false,
+      panelHovered: false,
+      openTimer: 0,
+      closeTimer: 0,
+      dragPeek: false,
+      keepVisibleForDrag: false
+    },
+    right: {
+      open: false,
+      handleHovered: false,
+      panelHovered: false,
+      openTimer: 0,
+      closeTimer: 0,
+      dragPeek: false,
+      keepVisibleForDrag: false
+    }
+  };
+
+  function isDesktopSidebarActive() {
+    return DESKTOP_SIDEBAR_MQ.matches;
+  }
+
+  function isSidebarCollapsed(side) {
+    return Boolean(side === "left" ? prefs.leftSidebarCollapsed : prefs.rightSidebarCollapsed);
+  }
+
+  function getSidebarEls(side) {
+    return side === "left"
+      ? {
+          panel: el.stagingDock,
+          handle: el.leftSidebarHandle,
+          toggleBtn: el.leftSidebarToggleBtn,
+          checkbox: el.leftSidebarCollapsedCheck
+        }
+      : {
+          panel: el.rightPanel,
+          handle: el.rightSidebarHandle,
+          toggleBtn: el.rightSidebarToggleBtn,
+          checkbox: el.rightSidebarCollapsedCheck
+        };
+  }
+
+  function clearSidebarTimers(side) {
+    const state = sidebarPeekState[side];
+    if (!state) return;
+    if (state.openTimer) {
+      window.clearTimeout(state.openTimer);
+      state.openTimer = 0;
+    }
+    if (state.closeTimer) {
+      window.clearTimeout(state.closeTimer);
+      state.closeTimer = 0;
+    }
+  }
+
+  function isTextOrSelectFocusedInside(panel) {
+    const active = document.activeElement;
+    if (!panel || !active || !panel.contains(active)) return false;
+    if (active.isContentEditable) return true;
+    const tag = active.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const type = String(active.type || "text").toLowerCase();
+      return !new Set(["checkbox", "radio", "button", "submit", "reset"]).has(type);
+    }
+    return false;
+  }
+
+  function shouldKeepSidebarPeekOpen(side) {
+    const { panel } = getSidebarEls(side);
+    if (isTextOrSelectFocusedInside(panel)) return true;
+    if (side === "left") {
+      return Boolean(sidebarPeekState.left.dragPeek);
+    }
+    return Boolean(
+      document.querySelector(".right-widgets.widget-order-editing, .right-widgets.widget-drag-active")
+    );
+  }
+
+  function syncSidebarInertState() {
+    const desktop = isDesktopSidebarActive();
+    ["left", "right"].forEach((side) => {
+      const { panel } = getSidebarEls(side);
+      const state = sidebarPeekState[side];
+      if (!panel) return;
+      if (!desktop) {
+        panel.inert = false;
+        return;
+      }
+      panel.inert = isSidebarCollapsed(side) && !state.open && !state.keepVisibleForDrag;
+    });
+  }
+
+  function openSidebarPeek(side) {
+    if (!isDesktopSidebarActive() || !isSidebarCollapsed(side)) return;
+    const state = sidebarPeekState[side];
+    const { panel, handle } = getSidebarEls(side);
+    clearSidebarTimers(side);
+    state.keepVisibleForDrag = false;
+    state.open = true;
+    if (panel) {
+      panel.inert = false;
+      panel.classList.add("is-peek-open");
+    }
+    handle?.classList.add("is-hidden-by-peek");
+  }
+
+  function closeSidebarPeek(side, { keepVisibleForDrag = false } = {}) {
+    const state = sidebarPeekState[side];
+    const { panel, handle } = getSidebarEls(side);
+    clearSidebarTimers(side);
+    state.open = false;
+    state.keepVisibleForDrag = Boolean(keepVisibleForDrag);
+    panel?.classList.remove("is-peek-open");
+    handle?.classList.remove("is-hidden-by-peek");
+    syncSidebarInertState();
+  }
+
+  function scheduleSidebarPeekOpen(side, delay = 120) {
+    const state = sidebarPeekState[side];
+    if (state.closeTimer) {
+      window.clearTimeout(state.closeTimer);
+      state.closeTimer = 0;
+    }
+    if (state.open || !isDesktopSidebarActive() || !isSidebarCollapsed(side)) return;
+    if (state.openTimer) return;
+    state.openTimer = window.setTimeout(() => {
+      state.openTimer = 0;
+      if ((state.handleHovered || state.panelHovered) && isDesktopSidebarActive() && isSidebarCollapsed(side)) {
+        openSidebarPeek(side);
+      }
+    }, delay);
+  }
+
+  function scheduleSidebarPeekClose(side, delay = 260) {
+    const state = sidebarPeekState[side];
+    if (state.openTimer) {
+      window.clearTimeout(state.openTimer);
+      state.openTimer = 0;
+    }
+    if (state.closeTimer) {
+      window.clearTimeout(state.closeTimer);
+    }
+    state.closeTimer = window.setTimeout(() => {
+      state.closeTimer = 0;
+      if (!isDesktopSidebarActive() || !isSidebarCollapsed(side)) return;
+      if (state.handleHovered || state.panelHovered || shouldKeepSidebarPeekOpen(side)) return;
+      closeSidebarPeek(side);
+    }, delay);
+  }
+
+  function setSidebarCollapsed(side, collapsed, { toast = true } = {}) {
+    const nextCollapsed = Boolean(collapsed);
+    if (side === "left") prefs.leftSidebarCollapsed = nextCollapsed;
+    else prefs.rightSidebarCollapsed = nextCollapsed;
+
+    const state = sidebarPeekState[side];
+    state.handleHovered = false;
+    state.panelHovered = false;
+    state.dragPeek = false;
+    state.keepVisibleForDrag = false;
+    closeSidebarPeek(side);
+
+    PlannerAPI.savePrefs(prefs);
+    applyPrefsToUI();
+    if (toast) {
+      const label = side === "left" ? "좌측 사이드바" : "우측 사이드바";
+      showToast(
+        nextCollapsed ? `${label}를 접었습니다 (가장자리 호버로 열기)` : `${label}를 고정했습니다`,
+        nextCollapsed ? "↔️" : "📌"
+      );
+    }
+  }
+
+  function initDesktopSidebars() {
+    ["left", "right"].forEach((side) => {
+      const state = sidebarPeekState[side];
+      const { panel, handle, toggleBtn, checkbox } = getSidebarEls(side);
+
+      handle?.addEventListener("pointerenter", (e) => {
+        if (e.pointerType === "touch") return;
+        state.handleHovered = true;
+        scheduleSidebarPeekOpen(side, 120);
+      });
+      handle?.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "touch") return;
+        state.handleHovered = false;
+        scheduleSidebarPeekClose(side, 260);
+      });
+      handle?.addEventListener("click", () => {
+        setSidebarCollapsed(side, false);
+      });
+
+      panel?.addEventListener("pointerenter", (e) => {
+        if (e.pointerType === "touch") return;
+        state.panelHovered = true;
+        if (state.closeTimer) {
+          window.clearTimeout(state.closeTimer);
+          state.closeTimer = 0;
+        }
+      });
+      panel?.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "touch") return;
+        state.panelHovered = false;
+        scheduleSidebarPeekClose(side, 260);
+      });
+      panel?.addEventListener("focusout", () => {
+        window.requestAnimationFrame(() => {
+          if (
+            !panel.contains(document.activeElement) &&
+            isDesktopSidebarActive() &&
+            isSidebarCollapsed(side) &&
+            !state.handleHovered &&
+            !state.panelHovered &&
+            !shouldKeepSidebarPeekOpen(side)
+          ) {
+            scheduleSidebarPeekClose(side, 180);
+          }
+        });
+      });
+
+      toggleBtn?.addEventListener("click", () => {
+        setSidebarCollapsed(side, !isSidebarCollapsed(side));
+      });
+      checkbox?.addEventListener("change", (e) => {
+        setSidebarCollapsed(side, Boolean(e.target.checked), { toast: false });
+      });
+    });
+
+    const handleBreakpointChange = () => {
+      ["left", "right"].forEach((side) => {
+        const state = sidebarPeekState[side];
+        state.handleHovered = false;
+        state.panelHovered = false;
+        state.dragPeek = false;
+        state.keepVisibleForDrag = false;
+        closeSidebarPeek(side);
+      });
+      syncSidebarInertState();
+    };
+    if (typeof DESKTOP_SIDEBAR_MQ.addEventListener === "function") {
+      DESKTOP_SIDEBAR_MQ.addEventListener("change", handleBreakpointChange);
+    } else if (typeof DESKTOP_SIDEBAR_MQ.addListener === "function") {
+      DESKTOP_SIDEBAR_MQ.addListener(handleBreakpointChange);
+    }
+    syncSidebarInertState();
+  }
+
   function applyPrefsToUI() {
     document.documentElement.setAttribute("data-theme", prefs.theme);
     document
@@ -3450,6 +3719,28 @@
       if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
     });
     if (el.placedTasksOnlyBtn) el.placedTasksOnlyBtn.classList.toggle("is-active", Boolean(prefs.placedTasksOnly));
+
+    const leftCollapsed = Boolean(prefs.leftSidebarCollapsed);
+    const rightCollapsed = Boolean(prefs.rightSidebarCollapsed);
+    document.documentElement.setAttribute("data-left-sidebar", leftCollapsed ? "collapsed" : "pinned");
+    document.documentElement.setAttribute("data-right-sidebar", rightCollapsed ? "collapsed" : "pinned");
+    if (el.leftSidebarCollapsedCheck) el.leftSidebarCollapsedCheck.checked = leftCollapsed;
+    if (el.rightSidebarCollapsedCheck) el.rightSidebarCollapsedCheck.checked = rightCollapsed;
+    [
+      ["left", el.leftSidebarToggleBtn, leftCollapsed, "좌측 사이드바", "Alt+["],
+      ["right", el.rightSidebarToggleBtn, rightCollapsed, "우측 사이드바", "Alt+]"]
+    ].forEach(([side, btn, collapsed, label, shortcut]) => {
+      if (btn) {
+        btn.classList.toggle("is-unpinned", collapsed);
+        btn.setAttribute("aria-pressed", String(collapsed));
+        btn.setAttribute("aria-label", collapsed ? `${label} 고정` : `${label} 접기`);
+        btn.title = collapsed ? `${label} 고정 (${shortcut})` : `${label} 접기 · 자동 숨김 (${shortcut})`;
+      }
+      if (!collapsed && (sidebarPeekState[side].open || sidebarPeekState[side].keepVisibleForDrag)) {
+        closeSidebarPeek(side);
+      }
+    });
+    syncSidebarInertState();
 
     if (el.earlyToggleBtn) {
       el.earlyToggleBtn.classList.toggle("active", prefs.earlyCollapsed);
@@ -3645,6 +3936,9 @@
       tools.classList.toggle("hidden", !editing);
       edit.setAttribute("aria-pressed", String(editing));
       edit.textContent = editing ? "편집 완료" : "순서 편집";
+      if (!editing && isDesktopSidebarActive() && isSidebarCollapsed("right") && !sidebarPeekState.right.panelHovered && !sidebarPeekState.right.handleHovered && !shouldKeepSidebarPeekOpen("right")) {
+        scheduleSidebarPeekClose("right", 220);
+      }
     });
     document.getElementById("widgetOrderResetBtn").addEventListener("click", () => {
       prefs.widgetOrder = ["summary", "pomodoro", "mit", "dday", "habits", "memo"];
@@ -3938,6 +4232,8 @@
           });
           card.addEventListener("dragend", () => {
             activeHtmlDragPayload = null;
+            sidebarPeekState.left.keepVisibleForDrag = false;
+            syncSidebarInertState();
             card.classList.remove("is-dragging");
             clearDockDropTargets();
             clearTimelineDropGhost();
@@ -4072,6 +4368,8 @@
               });
               card.addEventListener("dragend", () => {
                 activeHtmlDragPayload = null;
+                sidebarPeekState.left.keepVisibleForDrag = false;
+                syncSidebarInertState();
                 card.classList.remove("is-dragging");
                 clearDockDropTargets();
                 clearTimelineDropGhost();
@@ -4181,6 +4479,8 @@
               });
               card.addEventListener("dragend", () => {
                 activeHtmlDragPayload = null;
+                sidebarPeekState.left.keepVisibleForDrag = false;
+                syncSidebarInertState();
                 card.classList.remove("is-dragging");
                 clearDockDropTargets();
                 clearTimelineDropGhost();
@@ -4601,16 +4901,54 @@
 
   function syncDockDragState(sourceEl, ghostRef, ev, clientX, clientY, cachedRects = null) {
     const timelineRect = cachedRects?.timeline ?? el.timelineScroll?.getBoundingClientRect() ?? null;
-    const dockRect = cachedRects?.dock ?? el.stagingDock?.getBoundingClientRect() ?? null;
-    const backlogRect =
+    const isCollapsedDesktopLeft = isDesktopSidebarActive() && isSidebarCollapsed("left");
+    let dockRect = cachedRects?.dock ?? el.stagingDock?.getBoundingClientRect() ?? null;
+    let backlogRect =
       el.backlogSection && !el.backlogSection.classList?.contains("hidden")
         ? cachedRects?.backlog ?? el.backlogSection.getBoundingClientRect()
         : null;
+
+    if (isCollapsedDesktopLeft) {
+      const wsRect = el.workspaceGrid?.getBoundingClientRect();
+      const dockWidth = el.stagingDock?.offsetWidth || 270;
+      const openLeft = (wsRect ? wsRect.left : 0) + 10;
+      const openDockRect = {
+        left: openLeft,
+        right: openLeft + dockWidth,
+        top: (wsRect ? wsRect.top : 0) + 10,
+        bottom: (wsRect ? wsRect.bottom : window.innerHeight) - 10,
+        width: dockWidth,
+        height: Math.max(0, (wsRect ? wsRect.height : window.innerHeight) - 20)
+      };
+      const edgeTriggerX = (timelineRect ? timelineRect.left : openLeft + 18) + 12;
+
+      if (!sidebarPeekState.left.dragPeek && clientX <= edgeTriggerX) {
+        sidebarPeekState.left.dragPeek = true;
+        openSidebarPeek("left");
+      } else if (sidebarPeekState.left.dragPeek && clientX > openDockRect.right + 16) {
+        sidebarPeekState.left.dragPeek = false;
+        closeSidebarPeek("left");
+      }
+
+      if (sidebarPeekState.left.dragPeek) {
+        dockRect = openDockRect;
+        backlogRect =
+          el.backlogSection && !el.backlogSection.classList?.contains("hidden")
+            ? el.backlogSection.getBoundingClientRect()
+            : null;
+      } else {
+        dockRect = null;
+        backlogRect = null;
+      }
+    }
+
     const isOverDock = !el.stagingDock?.classList?.contains("hidden") && isPointInRect(dockRect, clientX, clientY);
     const isOverBacklog = isOverDock && isPointInRect(backlogRect, clientX, clientY);
     const dockDropTarget = isOverBacklog ? "backlog" : isOverDock ? "untimed" : null;
     const isLeavingTimeline = Boolean(
-      isOverDock || (timelineRect && dockRect && dockRect.width > 0 && clientX < timelineRect.left)
+      isOverDock ||
+        (isCollapsedDesktopLeft && sidebarPeekState.left.dragPeek) ||
+        (timelineRect && dockRect && dockRect.width > 0 && clientX < timelineRect.left)
     );
 
     el.stagingDock?.classList.toggle("drop-active", dockDropTarget === "untimed");
@@ -4648,6 +4986,12 @@
     sourceEl?.classList.remove("is-unscheduling");
     el.stagingDock?.classList.remove("drop-active");
     clearDockDropTargets();
+    if (sidebarPeekState.left.dragPeek) {
+      sidebarPeekState.left.dragPeek = false;
+      if (isDesktopSidebarActive() && isSidebarCollapsed("left")) {
+        scheduleSidebarPeekClose("left", 180);
+      }
+    }
   }
 
   function bindReminderMarkerInteractions(marker, pill, ev) {
@@ -5380,6 +5724,9 @@
     el.timelineScroll.addEventListener("dragover", (e) => {
       if (!activeHtmlDragPayload) return;
       e.preventDefault();
+      if (isDesktopSidebarActive() && isSidebarCollapsed("left") && sidebarPeekState.left.open) {
+        closeSidebarPeek("left", { keepVisibleForDrag: true });
+      }
       if (touchDraftSlot) clearTouchDraftSlot();
       const isAlt = Boolean(e.altKey);
       const span = Math.max(15, activeHtmlDragPayload.durationMin || getDefaultDurationMin());
@@ -8394,6 +8741,64 @@
       },
       {
         kind: "action",
+        id: "act-left-sidebar",
+        icon: prefs.leftSidebarCollapsed ? "📌" : "◧",
+        title: prefs.leftSidebarCollapsed ? "좌측 사이드바 고정" : "좌측 사이드바 접기",
+        sub: prefs.leftSidebarCollapsed
+          ? "시간 미정 할 일 패널을 화면에 항상 고정 (Alt+[)"
+          : "좌측 패널을 숨기고 마우스 호버로 열기 (Alt+[)",
+        badge: prefs.leftSidebarCollapsed ? "고정" : "접기",
+        keywords: "좌측 사이드바 패널 접기 고정 숨김 도크 sidebar left",
+        run: () => setSidebarCollapsed("left", !isSidebarCollapsed("left"))
+      },
+      {
+        kind: "action",
+        id: "act-right-sidebar",
+        icon: prefs.rightSidebarCollapsed ? "📌" : "◨",
+        title: prefs.rightSidebarCollapsed ? "우측 사이드바 고정" : "우측 사이드바 접기",
+        sub: prefs.rightSidebarCollapsed
+          ? "오늘 요약·위젯 패널을 화면에 항상 고정 (Alt+])"
+          : "우측 패널을 숨기고 마우스 호버로 열기 (Alt+])",
+        badge: prefs.rightSidebarCollapsed ? "고정" : "접기",
+        keywords: "우측 사이드바 패널 접기 고정 숨김 위젯 sidebar right",
+        run: () => setSidebarCollapsed("right", !isSidebarCollapsed("right"))
+      },
+      {
+        kind: "action",
+        id: "act-focus-layout",
+        icon: prefs.leftSidebarCollapsed && prefs.rightSidebarCollapsed ? "🖥️" : "🧘",
+        title:
+          prefs.leftSidebarCollapsed && prefs.rightSidebarCollapsed
+            ? "양쪽 사이드바 모두 고정"
+            : "타임라인 집중 보기 (양쪽 사이드바 접기)",
+        sub:
+          prefs.leftSidebarCollapsed && prefs.rightSidebarCollapsed
+            ? "좌·우 사이드바를 모두 기본 고정 상태로 복원"
+            : "좌·우 사이드바를 모두 접어 타임라인을 최대 너비로 보기",
+        badge: prefs.leftSidebarCollapsed && prefs.rightSidebarCollapsed ? "복원" : "집중",
+        keywords: "타임라인 집중 보기 양쪽 사이드바 접기 고정 풀화면 focus layout",
+        run: () => {
+          const bothCollapsed = isSidebarCollapsed("left") && isSidebarCollapsed("right");
+          prefs.leftSidebarCollapsed = !bothCollapsed;
+          prefs.rightSidebarCollapsed = !bothCollapsed;
+          ["left", "right"].forEach((side) => {
+            const st = sidebarPeekState[side];
+            st.handleHovered = false;
+            st.panelHovered = false;
+            st.dragPeek = false;
+            st.keepVisibleForDrag = false;
+            closeSidebarPeek(side);
+          });
+          PlannerAPI.savePrefs(prefs);
+          applyPrefsToUI();
+          showToast(
+            bothCollapsed ? "양쪽 사이드바를 모두 고정했습니다" : "양쪽 사이드바를 모두 접었습니다",
+            bothCollapsed ? "📌" : "🧘"
+          );
+        }
+      },
+      {
+        kind: "action",
         id: "act-settings",
         icon: "⚙️",
         title: "플래너 설정 열기",
@@ -9788,6 +10193,7 @@
     });
 
     setupWidgetOrder();
+    initDesktopSidebars();
 
     el.widgetConfigBtn?.addEventListener("click", () => {
       openApiSettingsModal("general", el.settingsDisplaySection);
@@ -10422,7 +10828,30 @@
         return;
       }
 
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        !isEditingText &&
+        !hasBlockingOverlay &&
+        isDesktopSidebarActive()
+      ) {
+        if (e.code === "BracketLeft") {
+          e.preventDefault();
+          setSidebarCollapsed("left", !isSidebarCollapsed("left"));
+          return;
+        }
+        if (e.code === "BracketRight") {
+          e.preventDefault();
+          setSidebarCollapsed("right", !isSidebarCollapsed("right"));
+          return;
+        }
+      }
+
       if (e.key === "Escape") {
+        closeSidebarPeek("left");
+        closeSidebarPeek("right");
         if (
           el.eventModal &&
           !el.eventModal.classList.contains("hidden") &&
