@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.8.2";
+  const APP_VERSION = "v1.8.3";
   const APP_CHANGELOG = [
+    {
+      version: "v1.8.3",
+      date: "2026-12-10",
+      items: [
+        "타임라인의 중요·핵심 Top 3(MIT)·알림 블록에 마우스를 올리거나 선택했을 때 테두리·배경·그림자 강조 효과가 적용되지 않던 CSS 우선순위 문제 수정"
+      ]
+    },
     {
       version: "v1.8.2",
       date: "2026-12-10",
