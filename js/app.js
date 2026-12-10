@@ -10,8 +10,15 @@
   }, true);
 
   const COLLAPSED_EARLY_HEIGHT = 30;
-  const APP_VERSION = "v1.8.1";
+  const APP_VERSION = "v1.8.2";
   const APP_CHANGELOG = [
+    {
+      version: "v1.8.2",
+      date: "2026-12-10",
+      items: [
+        "좌측 도크 카드(할 일·일정·알림·중요)에 마우스를 올렸을 때 각 유형 색상에 자연스럽게 어울리는 테두리·배경·제목 호버 스타일로 개선"
+      ]
+    },
     {
       version: "v1.8.1",
       date: "2026-12-10",

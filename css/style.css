@@ -1390,11 +1390,13 @@ html[data-theme="light"] .island-expanded {
   border-radius: 8px;
   padding: 8px 9px;
   cursor: grab;
-  transition: transform 0.12s, border-color 0.12s, opacity 0.15s;
+  box-shadow: var(--dock-mit-ring, 0 0 0 0 transparent), var(--dock-shadow, none);
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease, opacity 0.15s ease;
 }
 
 .dock-card:hover {
-  border-color: var(--accent);
+  border-color: var(--border-strong);
+  --dock-shadow: var(--panel-shadow);
   transform: translateY(-1px);
 }
 
@@ -1418,14 +1420,55 @@ html[data-theme="light"] .island-expanded {
 .dock-card[data-type="schedule"] { border-left-color: var(--type-schedule); }
 .dock-card[data-type="task"] { border-left-color: var(--type-task); }
 .dock-card[data-type="reminder"] {
+  border-color: rgba(245, 158, 11, 0.32);
   border-left-color: var(--type-reminder);
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(239, 68, 68, 0.06));
-  border-color: rgba(245, 158, 11, 0.32);
 }
 
 html[data-theme="light"] .dock-card[data-type="reminder"] {
-  background: linear-gradient(135deg, #fffbeb, #fef3c7);
   border-color: rgba(217, 119, 6, 0.34);
+  border-left-color: var(--type-reminder);
+  background: linear-gradient(135deg, #fffbeb, #fef3c7);
+}
+
+.dock-card[data-type="schedule"]:not(.is-important):hover {
+  border-color: rgba(59, 130, 246, 0.45);
+  border-left-color: var(--type-schedule);
+  background: color-mix(in srgb, var(--type-schedule) 7%, var(--surface-2));
+  --dock-shadow: 0 4px 12px rgba(59, 130, 246, 0.12);
+}
+
+html[data-theme="light"] .dock-card[data-type="schedule"]:not(.is-important):hover {
+  border-color: rgba(59, 130, 246, 0.42);
+  border-left-color: var(--type-schedule);
+  background: #f8fbff;
+  --dock-shadow: 0 3px 10px rgba(59, 130, 246, 0.1);
+}
+
+.dock-card[data-type="task"]:not(.is-important):hover {
+  border-color: rgba(16, 185, 129, 0.45);
+  border-left-color: var(--type-task);
+  background: color-mix(in srgb, var(--type-task) 7%, var(--surface-2));
+  --dock-shadow: 0 4px 12px rgba(16, 185, 129, 0.12);
+}
+
+html[data-theme="light"] .dock-card[data-type="task"]:not(.is-important):hover {
+  border-color: rgba(16, 185, 129, 0.42);
+  border-left-color: var(--type-task);
+  background: #f6fdf9;
+  --dock-shadow: 0 3px 10px rgba(16, 185, 129, 0.1);
+}
+
+.dock-card[data-type="reminder"]:not(.is-important):hover {
+  border-color: rgba(245, 158, 11, 0.52);
+  border-left-color: var(--type-reminder);
+  --dock-shadow: 0 4px 12px rgba(245, 158, 11, 0.14);
+}
+
+html[data-theme="light"] .dock-card[data-type="reminder"]:not(.is-important):hover {
+  border-color: rgba(217, 119, 6, 0.48);
+  border-left-color: var(--type-reminder);
+  --dock-shadow: 0 3px 10px rgba(217, 119, 6, 0.12);
 }
 
 .dock-card.is-routine:not(.is-done):not(.is-skipped) {
@@ -1444,14 +1487,31 @@ html[data-theme="light"] .dock-card[data-type="reminder"] {
   background: linear-gradient(135deg, rgba(244, 63, 94, 0.17), rgba(225, 29, 72, 0.08));
 }
 
+.dock-card.is-important:hover {
+  border-color: rgba(251, 113, 133, 0.72);
+  border-left-color: #fb7185;
+  --dock-shadow: 0 4px 14px rgba(244, 63, 94, 0.18);
+}
+
 html[data-theme="light"] .dock-card.is-important {
   border-color: rgba(225, 29, 72, 0.42);
   border-left-color: #e11d48;
   background: linear-gradient(135deg, #fff1f2, #ffe4e6);
 }
 
+html[data-theme="light"] .dock-card.is-important:hover {
+  border-color: rgba(225, 29, 72, 0.58);
+  border-left-color: #e11d48;
+  --dock-shadow: 0 3px 12px rgba(225, 29, 72, 0.14);
+}
+
 .dock-card.is-mit {
-  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.48), 0 2px 10px rgba(245, 158, 11, 0.12);
+  --dock-mit-ring: inset 0 0 0 1px rgba(251, 191, 36, 0.48);
+  --dock-shadow: 0 2px 10px rgba(245, 158, 11, 0.12);
+}
+
+.dock-card.is-mit:hover {
+  --dock-mit-ring: inset 0 0 0 1px rgba(251, 191, 36, 0.72);
 }
 
 .dock-card.is-important .dock-card-title {
@@ -1494,6 +1554,17 @@ html[data-theme="light"] .reminder-pill-card.is-important {
 .reminder-pill-card:hover {
   transform: translateY(-1px);
   border-color: rgba(251, 191, 36, 0.7);
+  border-left-color: var(--type-reminder);
+}
+
+.reminder-pill-card.is-important:hover {
+  border-color: rgba(251, 113, 133, 0.72);
+  border-left-color: #fb7185;
+}
+
+html[data-theme="light"] .reminder-pill-card.is-important:hover {
+  border-color: rgba(225, 29, 72, 0.58);
+  border-left-color: #e11d48;
 }
 
 .reminder-pill-card.is-done {
@@ -1558,6 +1629,22 @@ html[data-theme="light"] .reminder-pill-time {
 
 .dock-card-title:hover {
   color: var(--accent-hover);
+}
+
+.dock-card[data-type="schedule"]:not(.is-important) .dock-card-title:hover {
+  color: var(--sat-color);
+}
+
+.dock-card[data-type="task"]:not(.is-important) .dock-card-title:hover {
+  color: var(--success-ink);
+}
+
+.dock-card[data-type="reminder"]:not(.is-important) .dock-card-title:hover {
+  color: var(--warning-ink);
+}
+
+.dock-card.is-important .dock-card-title:hover {
+  color: var(--important-ink);
 }
 
 .dock-card-meta {
